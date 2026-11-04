@@ -39,6 +39,7 @@ use explainer::Explain;
 use hosting::pages::{HostingDetail, HostingEdit, HostingHistory, HostingList, HostingNew};
 use information::{About, Apps, Contact, Develop, Migration, Operate, People, SelfHosting};
 use portal::*;
+use membership::api_login::ApiLoginCallback;
 
 #[derive(Debug, Clone, Routable, PartialEq)]
 enum Route {
@@ -91,6 +92,8 @@ enum Route {
     ServerDetail { slug: String },
     #[route("/login")]
     Login {},
+    #[route("/login/api/callback?:..query")]
+    ApiLoginCallback {query:String},
     #[route("/account")]
     Account {},
     #[route("/account/comments")]

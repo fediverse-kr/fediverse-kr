@@ -39,6 +39,24 @@ async fn clean(db: &Database, c: &Candidate, members: &[Uuid]) {
 }
 #[tokio::test]
 #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn api_approved_accounts_are_eligible_for_separate_operator_verification() {
+    let db=fixtures::database().await;
+    let member=fixtures::member(&db).await;
+    let active=session(&db,&member.token).await;
+    let c=setup(&db,&active).await;
+    for provider in ["mastodon_oauth","misskey_miauth"] {
+        diesel::sql_query("UPDATE member_linked_accounts SET provider=$2 WHERE id=$1")
+            .bind::<SqlUuid,_>(c.account_id).bind::<Text,_>(provider)
+            .execute(&mut db.pool.get().await.unwrap()).await.unwrap();
+        // API login proves the account, NOT ownership of its server. Only the
+        // candidate is accepted here; the existing operator proof is still needed.
+        assert_eq!(db.api_owner_candidate(&active,c.account_id,&c.domain).await.unwrap(),c);
+        assert!(db.owned_sites(&active,0).await.unwrap().sites.is_empty());
+    }
+    clean(&db,&c,&[member.member.id]).await;
+}
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
 async fn api_owner_claim_rechecks_member_session_account_revision_and_dns_priority() {
     let db = fixtures::database().await;
     let a = fixtures::member(&db).await;

@@ -8,6 +8,15 @@ pub struct Config {
     pub secure: bool,
 }
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn for_test(database_url: String) -> Self {
+        assert!(local_database(&database_url) && database_url.ends_with("/fedkr_test"));
+        Self {
+            database_url,
+            origin: "http://127.0.0.1:12239".into(),
+            secure: false,
+        }
+    }
     pub fn from_env() -> Result<Self, &'static str> {
         let database_url =
             std::env::var("FEDKR_DATABASE_URL").map_err(|_| "FEDKR_DATABASE_URL is required")?;

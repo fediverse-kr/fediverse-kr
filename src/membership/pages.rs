@@ -56,18 +56,11 @@ pub fn Login() -> Element {
                     }
                 },
                 Some(Ok(state)) => rsx! {
-                    p { class: "membership-hint", "기존 회원이라면 예전에 인증한 연합 계정 주소를 사용해 주세요. 새 공개 인증글로 확인하면 기존 정보가 이어집니다." }
-                    section { class: "membership-card", aria_label: "연합 계정으로 로그인",
-                        FederatedForm {
+                    p { class: "membership-hint", "기존 회원이라면 예전에 인증한 연합 계정 주소를 사용해 주세요. 같은 계정으로 인증하면 기존 정보가 이어집니다." }
+                    LoginMethods {
                             available: state.federation_available && ready,
                             pending,
                             on_verified: move |_| { navigator.push(Route::Account {}); },
-                        }
-                    }
-                    details { class: "membership-card membership-disclosure",
-                        summary { "fediverse.kr ID와 암호가 있나요?" }
-                        p { class: "membership-hint", "연합 계정 인증 후 별도로 설정한 ID와 암호로 로그인할 수 있어요." }
-                        PasswordLogin { enabled: ready, pending, on_logged_in: move |_| { navigator.push(Route::Account {}); } }
                     }
                 },
                 Some(Err(error)) => rsx! {
@@ -82,6 +75,64 @@ pub fn Login() -> Element {
     }
 }
 
+#[component]
+fn LoginMethods(
+    available: bool,
+    pending: Signal<bool>,
+    on_verified: EventHandler<Member>,
+) -> Element {
+    let mut selected = use_signal(|| 0usize);
+    let mut server_hint = use_signal(String::new);
+    let ready = use_context::<Signal<bool>>()();
+    rsx! {
+        section {class:"login-methods",
+            div {class:"login-method-mobile",
+                select {id:"login-method-select",aria_label:"로그인 방법",value:selected().to_string(),disabled:pending()||!ready,
+                    onchange:move |event| {
+                        if let Ok(index)=event.value().parse::<usize>() {
+                            if index<3 {selected.set(index);}
+                        }
+                    },
+                    option {value:"0","연합 인증으로 로그인"}
+                    option {value:"1","ID로 로그인"}
+                    option {value:"2","API로 로그인하기"}
+                }
+            }
+            div {class:"login-tabs",role:"tablist",aria_label:"로그인 방법",
+                for (index,label) in ["연합 인증으로 로그인","ID로 로그인","API로 로그인하기"].into_iter().enumerate() {
+                    button {id:"login-tab-{index}",r#type:"button",role:"tab",
+                        aria_selected:selected()==index,aria_controls:"login-panel-{index}",
+                        tabindex:if selected()==index{0}else{-1},disabled:pending()||!ready,
+                        onclick:move |_|selected.set(index),
+                        onkeydown:move |event|{
+                            let next=match event.key(){Key::ArrowRight=>Some((index+1)%3),Key::ArrowLeft=>Some((index+2)%3),Key::Home=>Some(0),Key::End=>Some(2),_=>None};
+                            if let Some(next)=next {event.prevent_default();selected.set(next);spawn(async move{let _=document::eval(&format!("document.getElementById('login-tab-{next}').focus();")).await;});}
+                        },
+                        "{label}"
+                    }
+                }
+            }
+            div {id:"login-panel-0",role:"tabpanel",aria_labelledby:"login-tab-0",hidden:selected()!=0,class:"login-panel",
+                FederatedForm {available,pending,on_verified,
+                    on_api_requested:move |handle:String|{
+                        server_hint.set(handle.trim().rsplit_once('@').map(|(_,domain)|domain.to_string()).unwrap_or_default());
+                        selected.set(2);
+                        spawn(async move{let _=document::eval("const select=document.getElementById('login-method-select'); (select.getClientRects().length ? select : document.getElementById('login-tab-2')).focus();").await;});
+                    }
+                }
+            }
+            div {id:"login-panel-1",role:"tabpanel",aria_labelledby:"login-tab-1",hidden:selected()!=1,class:"login-panel",
+                h2 {"ID로 로그인"}
+                p {class:"login-panel-help","연합 계정 인증 후 별도로 설정한 ID와 암호로 로그인할 수 있어요."}
+                PasswordLogin {enabled:ready,pending,on_logged_in:on_verified}
+            }
+            div {id:"login-panel-2",role:"tabpanel",aria_labelledby:"login-tab-2",hidden:selected()!=2,class:"login-panel",
+                super::api_login::ApiLoginForm {initial_server:server_hint(),pending}
+            }
+        }
+    }
+}
+
 /// The exact same public-post challenge is used for first login and adding an account.
 #[component]
 fn FederatedForm(
@@ -90,11 +141,13 @@ fn FederatedForm(
     #[props(default)] linking: bool,
     #[props(default)] initial_handle: String,
     #[props(default)] reauthenticating: bool,
+    #[props(default)] on_api_requested: Option<EventHandler<String>>,
     on_verified: EventHandler<Member>,
 ) -> Element {
     let mut handle = use_signal(move || initial_handle);
     let mut challenge = use_signal(|| None::<Challenge>);
     let mut error = use_signal(String::new);
+    let mut api_suggested = use_signal(|| false);
     let ready = use_context::<Signal<bool>>()();
     let blocked = pending() || !available || !ready;
     let prefix = if reauthenticating {
@@ -142,6 +195,7 @@ fn FederatedForm(
                                         on_verified.call(member);
                                     }
                                     Err(failure) => {
+                                        api_suggested.set(super::api_login::remote_fetch_denied(&failure));
                                         error.set(error_message(failure));
                                         pending.set(false);
                                     }
@@ -175,10 +229,14 @@ fn FederatedForm(
                     }
                     pending.set(true);
                     error.set(String::new());
+                    api_suggested.set(false);
                     spawn(async move {
                         match api::begin_federated(input).await {
                             Ok(issued) => challenge.set(Some(issued)),
-                            Err(failure) => error.set(error_message(failure)),
+                            Err(failure) => {
+                                api_suggested.set(super::api_login::remote_fetch_denied(&failure));
+                                error.set(error_message(failure));
+                            },
                         }
                         pending.set(false);
                     });
@@ -200,6 +258,29 @@ fn FederatedForm(
                     if pending() { "계정 확인 중…" } else { "인증 문구 받기" }
                 }
                 p { class: "membership-hint", "다음 단계에서 인증 문구를 내 계정의 공개 글로 올리면 됩니다. SNS 암호는 필요 없어요." }
+            }
+        }
+        if api_suggested() {
+            if let Some(on_api_requested)=on_api_requested {
+                button {r#type:"button",class:"text-link api-login-suggestion",disabled:pending(),
+                    onclick:move |_|on_api_requested.call(handle()),"API로 로그인해 보기"}
+            }
+        }
+        if let Some(on_api_requested) = on_api_requested {
+            aside { class: "public-auth-limitation",
+                p { "인증된 가져오기(Authorized Fetch·보안 모드)를 요구하는 서버의 공개글 인증은 아직 지원하지 않아요. 지원하는 소프트웨어라면 API로 로그인해 주세요." }
+                button { r#type: "button", class: "text-link", disabled: pending(),
+                    onclick: move |_| on_api_requested.call(handle()), "API로 로그인하기"
+                }
+            }
+        }
+        if linking || reauthenticating {
+            details {class:"api-login-linked-option",
+                summary {"API로 인증하기"}
+                super::api_login::ApiLoginForm {
+                    initial_server:handle().rsplit_once('@').map(|(_,domain)|domain.to_string()).unwrap_or_default(),
+                    pending
+                }
             }
         }
     }
@@ -265,9 +346,17 @@ fn PasswordLogin(
 
 #[component]
 pub fn Account() -> Element {
-    let ready = use_context::<Signal<bool>>()();
+    let ready = use_context::<Signal<bool>>();
     let pending = use_signal(|| false);
+    let navigator = use_navigator();
     let mut account = use_server_future(api::session)?;
+    use_effect(move || {
+        if ready()
+            && account().is_some_and(|result| result.is_ok_and(|state| state.member.is_none()))
+        {
+            navigator.replace(Route::Login {});
+        }
+    });
     rsx! {
         document::Title { "내 계정 — fediverse.kr" }
         main { id: "content", class: "membership-page wrap",
@@ -279,14 +368,15 @@ pub fn Account() -> Element {
                     AccountPanel { state, pending, on_changed: move |_| account.restart() }
                 },
                 Some(Ok(_)) => rsx! {
-                    section { class: "membership-card", h2 { "먼저 로그인해 주세요." }
+                    section { class: "membership-card",
+                        p { role: "status", "로그인 화면으로 이동하고 있어요." }
                         Link { class: "primary-button", to: Route::Login {}, "로그인" }
                     }
                 },
                 Some(Err(error)) => rsx! {
                     section { class: "membership-card",
                         FormMessage { error: true, text: error_message(error) }
-                        button { class: "secondary-button", disabled: !ready, onclick: move |_| account.restart(), "다시 불러오기" }
+                        button { class: "secondary-button", disabled: !ready(), onclick: move |_| account.restart(), "다시 불러오기" }
                     }
                 },
                 None => rsx! { p { role: "status", "계정 정보를 확인하고 있어요." } },

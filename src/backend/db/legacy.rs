@@ -78,6 +78,8 @@ const TARGET_TABLES: &[&str] = &[
     "member_sessions",
     "member_linked_accounts",
     "member_link_challenges",
+    "member_api_logins",
+    "member_oauth_clients",
     "member_auth_rate_limits",
     "federation_instance_keys",
     "directory_sites",

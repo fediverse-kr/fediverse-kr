@@ -1,4 +1,5 @@
 pub mod activation;
+pub(crate) mod api_login;
 pub mod auth;
 pub mod catalog_editing;
 pub mod catalog_logos;

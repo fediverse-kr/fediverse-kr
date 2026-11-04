@@ -37,6 +37,7 @@ async fn cancel_identity_challenges(
 ) -> Result<(), AuthError> {
     // Include outstanding anonymous login proofs for the identities being
     // detached, not only session-bound link challenges (which cascade).
+    super::super::api_login::cancel_member(conn, member).await?;
     diesel::delete(
         challenges::table.filter(
             challenges::actor_url.eq_any(
@@ -122,6 +123,7 @@ impl Database {
                 if count <= 1 && current.password_hash.is_none() {
                     return Err(AuthError::LastLoginMethod);
                 }
+                super::super::api_login::cancel_actor(conn, &actor).await?;
                 diesel::delete(challenges::table.filter(challenges::actor_url.eq(actor)))
                     .execute(conn)
                     .await?;

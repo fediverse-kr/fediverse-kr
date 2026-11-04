@@ -1,6 +1,6 @@
 //! First-login continuity with Phoenix AuthController.find_or_create_user.
 //! The old service used a normalized, freshly verified handle, not a stored AP
-//! actor ID. Resolve that handle only after a valid new public proof, then pin
+//! actor ID. Resolve that handle only after a valid new identity proof, then pin
 //! its actor. Neither a handle string nor a legacy row is authentication alone.
 use super::*;
 use crate::backend::db::schema::member_legacy_claims as claims;
@@ -59,10 +59,11 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) async fn pin(
+pub(super) async fn pin_identity(
     conn: &mut AsyncPgConnection,
     claim: Option<&Claim>,
-    proof: &VerifiedIdentity,
+    actor: &str,
+    verified_at: DateTime<Utc>,
 ) -> Result<(), FlowError> {
     if let Some(claim) = claim.filter(|c| c.actor_url.is_none()) {
         // Caller holds the member lock and has rechecked this exact claim after
@@ -74,8 +75,8 @@ pub(super) async fn pin(
                 .filter(claims::actor_url.is_null()),
         )
         .set((
-            claims::actor_url.eq(Some(&proof.actor().id)),
-            claims::claimed_at.eq(Some(proof.verified_at())),
+            claims::actor_url.eq(Some(actor)),
+            claims::claimed_at.eq(Some(verified_at)),
         ))
         .execute(conn)
         .await;

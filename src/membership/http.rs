@@ -24,6 +24,10 @@ fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("Cookie"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 async fn prepare(request: Request, origin: &str) -> Result<Request, Response> {
@@ -74,8 +78,10 @@ pub async fn guard(request: Request, next: Next) -> Response {
         path,
         "/api/member/logout" | "/api/member/linked/remove" | "/api/member/withdraw"
     );
-    let private =
-        member_api || matches!(path, "/login" | "/account") || path.starts_with("/account/");
+    let private = member_api
+        || matches!(path, "/login" | "/account")
+        || path.starts_with("/account/")
+        || path.starts_with("/login/");
     if !member_api || request.method() != Method::POST {
         let response = next.run(request).await;
         return if private {

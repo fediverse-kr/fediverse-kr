@@ -386,6 +386,13 @@ pub(crate) mod server {
         error(code, &e.to_string())
     }
     pub fn federation_error(e: FederationError) -> ServerFnError {
+        if matches!(e,FederationError::HttpStatus(401|403)) {
+            return ServerFnError::ServerError {
+                code:400,
+                message:"이 서버에서 계정 조회를 허용하지 않았어요. API로 로그인해 보세요.".into(),
+                details:Some(serde_json::json!({"kind":"remote_fetch_denied"})),
+            };
+        }
         error(400, &e.to_string())
     }
     pub fn member_dto(m: auth::AuthenticatedMember) -> Member {

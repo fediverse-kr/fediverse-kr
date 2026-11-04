@@ -27,7 +27,7 @@ async fn candidate(
 ) -> Result<(Candidate, OwnerRow), Error> {
     // Member lock serializes unlink/reverification; do not disclose a private
     // site or take its lock until this account belongs to the caller.
-    let linked = diesel::sql_query("SELECT actor_url,handle,verified_at FROM member_linked_accounts WHERE id=$1 AND member_id=$2 AND provider='activitypub_post'")
+    let linked = diesel::sql_query("SELECT actor_url,handle,verified_at FROM member_linked_accounts WHERE id=$1 AND member_id=$2 AND provider IN ('activitypub_post','mastodon_oauth','misskey_miauth')")
         .bind::<SqlUuid,_>(account_id).bind::<SqlUuid,_>(session.member.id)
         .get_result::<Linked>(conn).await.optional()?.ok_or(Error::ApiNotOwner)?;
     let handle = crate::backend::federation::webfinger::AccountHandle::parse(&linked.handle)

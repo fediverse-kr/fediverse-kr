@@ -1,6 +1,7 @@
 //! Diesel is an infrastructure detail: callers receive domain models, not rows,
 //! SQL strings, connections, or Diesel expressions.
 mod catalog_editing;
+pub(crate) mod api_login;
 mod community;
 mod directory;
 #[cfg(test)]

@@ -34,6 +34,40 @@ enum SessionAuthentication {
     Preserve(AuthenticatedSession),
 }
 
+enum LoginEvidence<'a> {
+    Post {
+        id: Uuid,
+        nonce: &'a str,
+        code: &'a str,
+        proof: &'a VerifiedIdentity,
+        initial: &'a ProofChallenge,
+    },
+    Api {
+        nonce: &'a str,
+        proof: &'a crate::backend::api_login::Verified,
+    },
+}
+impl LoginEvidence<'_> {
+    fn actor(&self) -> &ResolvedActor {
+        match self {
+            Self::Post { proof, .. } => proof.actor(),
+            Self::Api { proof, .. } => proof.actor(),
+        }
+    }
+    fn verified_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Post { proof, .. } => proof.verified_at(),
+            Self::Api { proof, .. } => proof.verified_at(),
+        }
+    }
+    fn provider(&self) -> &str {
+        match self {
+            Self::Post { .. } => "activitypub_post",
+            Self::Api { proof, .. } => proof.provider(),
+        }
+    }
+}
+
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = users)]
 struct MemberRecord {
@@ -487,36 +521,64 @@ impl Database {
         proof: &VerifiedIdentity,
         initial: &ProofChallenge,
     ) -> Result<SessionGrant, FlowError> {
+        self.complete_login(
+            session,
+            LoginEvidence::Post {
+                id,
+                nonce,
+                code,
+                proof,
+                initial,
+            },
+        )
+        .await
+    }
+    pub(crate) async fn complete_api_login(
+        &self,
+        nonce: &str,
+        session: Option<&AuthenticatedSession>,
+        proof: &crate::backend::api_login::Verified,
+    ) -> Result<SessionGrant, FlowError> {
+        self.complete_login(session, LoginEvidence::Api { nonce, proof })
+            .await
+    }
+    async fn complete_login(
+        &self,
+        session: Option<&AuthenticatedSession>,
+        evidence: LoginEvidence<'_>,
+    ) -> Result<SessionGrant, FlowError> {
         let mut conn = self.pool.get().await.map_err(|_| FlowError::Unavailable)?;
         (&mut *conn)
             .transaction(async move |conn| {
+                let actor=evidence.actor();
+                let verified_at=evidence.verified_at();
                 // Serialize actor creation, then user -> session -> challenge. This
                 // lock order matches credential rotation and its cascading deletes.
-                let actor_digest = Sha256::digest(initial.actor_url.as_bytes());
+                let actor_digest = Sha256::digest(actor.id.as_bytes());
                 let key = i64::from_be_bytes(actor_digest[..8].try_into().expect("SHA-256"));
                 diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
                     .bind::<diesel::sql_types::BigInt, _>(key)
                     .execute(conn)
                     .await?;
                 let legacy_claim =
-                    legacy::lookup(conn, &initial.handle, &initial.actor_url).await?;
+                    legacy::lookup(conn, &actor.handle, &actor.id).await?;
                 let owners = accounts::table
                     .filter(
                         accounts::actor_url
-                            .eq(&initial.actor_url)
-                            .or(accounts::handle.eq(&initial.handle)),
+                            .eq(&actor.id)
+                            .or(accounts::handle.eq(&actor.handle)),
                     )
                     .select((accounts::member_id, accounts::actor_url))
                     .load::<(Uuid, String)>(conn)
                     .await?;
-                if owners.iter().any(|(_, actor)| actor != &initial.actor_url)
+                if owners.iter().any(|(_, id)| id != &actor.id)
                     || owners.len() > 1
                     || session
                         .is_some_and(|s| owners.iter().any(|(member, _)| *member != s.member.id))
                 {
                     return Err(FlowError::AlreadyLinked);
                 }
-                legacy::validate(legacy_claim.as_ref(), &initial.actor_url, &owners, session)?;
+                legacy::validate(legacy_claim.as_ref(), &actor.id, &owners, session)?;
                 let target = session
                     .map(|s| s.member.id)
                     .or_else(|| owners.as_slice().first().map(|(id, _)| *id))
@@ -531,7 +593,7 @@ impl Database {
                     let row = diesel::insert_into(users::table)
                         .values((
                             users::id.eq(Uuid::new_v4()),
-                            users::display_name.eq(flow::display_name(proof.actor())),
+                            users::display_name.eq(flow::display_name(actor)),
                         ))
                         .returning(MemberRecord::as_returning())
                         .get_result::<MemberRecord>(conn)
@@ -544,8 +606,8 @@ impl Database {
                 let current_owners = accounts::table
                     .filter(
                         accounts::actor_url
-                            .eq(&initial.actor_url)
-                            .or(accounts::handle.eq(&initial.handle)),
+                            .eq(&actor.id)
+                            .or(accounts::handle.eq(&actor.handle)),
                     )
                     .select((accounts::member_id, accounts::actor_url))
                     .load::<(Uuid, String)>(conn)
@@ -553,7 +615,7 @@ impl Database {
                 if current_owners != owners {
                     return Err(FlowError::Unauthenticated);
                 }
-                if legacy::lookup(conn, &initial.handle, &initial.actor_url).await? != legacy_claim
+                if legacy::lookup(conn, &actor.handle, &actor.id).await? != legacy_claim
                 {
                     // A different actor may have claimed the same legacy handle
                     // while this request waited for its member lock.
@@ -578,18 +640,16 @@ impl Database {
                         lifecycle::authorize(conn, session, true).await?;
                     }
                 }
-                let locked: ProofChallenge = challenges::table
-                    .find(id)
-                    .for_update()
-                    .select(ChallengeRecord::as_select())
-                    .first::<ChallengeRecord>(conn)
-                    .await
-                    .optional()?
-                    .ok_or(FlowError::InvalidChallenge)?
-                    .into();
-                flow::validate_binding(&locked, nonce, code, session, Utc::now())?;
-                flow::validate_proof(&locked, proof, Utc::now())?;
-                let actor = proof.actor();
+                match &evidence {
+                    LoginEvidence::Post{id,nonce,code,proof,initial}=>{
+                        let locked:ProofChallenge=challenges::table.find(*id).for_update().select(ChallengeRecord::as_select())
+                            .first::<ChallengeRecord>(conn).await.optional()?.ok_or(FlowError::InvalidChallenge)?.into();
+                        if locked.actor_url!=initial.actor_url || locked.handle!=initial.handle {return Err(FlowError::InvalidChallenge);}
+                        flow::validate_binding(&locked,nonce,code,session,Utc::now())?;
+                        flow::validate_proof(&locked,proof,Utc::now())?;
+                    }
+                    LoginEvidence::Api{nonce,proof}=>super::api_login::consume(conn,proof,nonce,session).await?,
+                }
                 let origin = safe_url(&actor.id)
                     .map_err(|_| FlowError::InvalidChallenge)?
                     .origin()
@@ -602,13 +662,13 @@ impl Database {
                         accounts::handle.eq(&actor.handle),
                         accounts::display_name.eq(flow::display_name(actor)),
                         accounts::profile_url.eq(actor.profile_url.as_deref().unwrap_or(&actor.id)),
-                        accounts::provider.eq("activitypub_post"),
+                        accounts::provider.eq(evidence.provider()),
                         accounts::provider_origin.eq(origin),
                         accounts::provider_subject_id.eq(&actor.id),
-                        accounts::verified_at.eq(proof.verified_at()),
+                        accounts::verified_at.eq(verified_at),
                         accounts::account_created_at.eq(actor.published),
                         accounts::account_created_at_verified_at
-                            .eq(actor.published.map(|_| proof.verified_at())),
+                            .eq(actor.published.map(|_| verified_at)),
                     ))
                     .on_conflict(accounts::actor_url)
                     .do_update()
@@ -644,9 +704,10 @@ impl Database {
                     )) => return Err(FlowError::AlreadyLinked),
                     Err(_) => return Err(FlowError::Unavailable),
                 }
+                if let LoginEvidence::Post{id,proof,..}=&evidence {
                 let consumed = diesel::update(
                     challenges::table
-                        .find(id)
+                        .find(*id)
                         .filter(challenges::consumed_at.is_null())
                         .filter(challenges::expires_at.gt(now)),
                 )
@@ -659,7 +720,8 @@ impl Database {
                 if consumed != 1 {
                     return Err(FlowError::InvalidChallenge);
                 }
-                legacy::pin(conn, legacy_claim.as_ref(), proof).await?;
+                }
+                legacy::pin_identity(conn,legacy_claim.as_ref(),&actor.id,verified_at).await?;
                 let authentication = if session.is_none() || !owners.is_empty() {
                     SessionAuthentication::Federated
                 } else {

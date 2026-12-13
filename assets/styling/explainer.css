@@ -9,8 +9,8 @@
 .ex-scrolly{position:relative;display:grid;grid-template-columns:minmax(230px,.82fr) minmax(0,1.7fr);gap:40px;align-items:start}
 .ex-story-step{min-height:80svh;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;padding:52px 0}
 .ex-overline{display:block;color:var(--ex-purple);font-size:12px;letter-spacing:.06em;font-weight:650;margin-bottom:24px}
-.ex-story-step h1,.ex-story-step h2{font-size:clamp(30px,3vw,47px);line-height:1.48;font-weight:720;letter-spacing:-.05em;white-space:pre-line;text-wrap:initial}
-.ex-story-step p{font-size:16px;line-height:1.9;color:var(--muted);margin-top:24px;word-break:keep-all;max-width:310px}
+.ex-story-step h1,.ex-story-step h2{font-size:clamp(30px,3vw,47px);line-height:1.48;font-weight:720;letter-spacing:-.05em;white-space:pre-line;text-wrap:initial;word-break:keep-all}
+.ex-story-step p{overflow-wrap:anywhere;font-size:16px;line-height:1.9;color:var(--muted);margin-top:24px;word-break:keep-all;max-width:310px}
 .ex-scroll-hint{display:flex;align-items:center;gap:8px;color:#757081;font-size:12px;margin-top:42px}
 .ex-stage-wrap{position:sticky;top:calc(var(--ex-nav-height) + 24px);padding-top:20px;min-width:0}
 .ex-basic-stage{position:relative;height:min(565px,calc(100svh - 170px));min-height:425px;background:#f4f3f8;border-radius:14px;isolation:isolate;overflow:hidden}
@@ -43,7 +43,7 @@
 .ex-chunks button{position:relative;height:44px;min-width:26px;flex:1;border:0;padding:0;background:transparent}
 .ex-chunks button>span{display:block;height:3px;border-radius:2px;background:#ded9e9;transition:background .3s}
 .ex-chunks button[aria-pressed="true"]>span{background:#7865bd}
-.ex-icon-button{display:grid;place-items:center;min-width:44px;min-height:44px;border:0;background:transparent;color:#776c86;border-radius:7px}
+.ex-icon-button{display:flex;align-items:center;justify-content:center;gap:4px;min-width:60px;font-size:13px;font-weight:650;min-height:44px;border:0;background:transparent;color:#776c86;border-radius:7px}
 .ex-icon-button:hover{background:#f3f0f8}
 .ex-after-story{padding-top:60px;padding-bottom:90px}
 .ex-one-line{font-size:clamp(21px,3vw,34px);font-weight:600;letter-spacing:-.04em;text-align:center;margin:0 0 70px;word-break:keep-all}
@@ -254,7 +254,7 @@
 @media(max-width:760px){
  .portal-root[data-ready=true] .ex-mobile-caption{display:block;padding:16px 2px 5px;min-height:118px}
  .ex-mobile-caption strong{display:block;font-size:21px;line-height:1.45;white-space:pre-line;letter-spacing:-.035em;word-break:keep-all}
- .ex-mobile-caption p{font-size:12px;color:var(--muted);line-height:1.7;margin-top:7px;word-break:keep-all}
+ .ex-mobile-caption p{font-size:14px;overflow-wrap:anywhere;color:var(--muted);line-height:1.7;margin-top:7px;word-break:keep-all}
  /* Keep semantic text and scroll anchors; only the visual caption follows the stage. */
  .portal-root[data-ready=true] .ex-story-step>*{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap}
  .ex-page[data-chapter=find] .ex-scene-pair{grid-template-rows:minmax(0,1fr)}

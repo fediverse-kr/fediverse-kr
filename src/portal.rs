@@ -116,11 +116,24 @@ pub fn Shell() -> Element {
             Outlet::<Route> {}
         }
         footer { class: "site-footer wrap",
-            Link { to:Route::About{}, "fediverse.kr 소개" }
-            p { "하나의 앱이 아닌, 서로 연결된 우리의 공간." }
-            Link { to:Route::Apps{}, "앱으로 이용하기" }
-            Link { to:Route::Contact{}, "문의하기" }
-            a { href: "https://github.com/fediverse-kr/fediverse-kr", "GitHub · 의견과 기여" }
+            nav { class: "public-feeds", aria_label: "fediverse.kr 소식",
+                div {
+                    strong { "fediverse.kr 소식" }
+                    p { "내 서버에서 아래 주소를 검색해 팔로우하세요." }
+                }
+                for (account, label) in [("notice", "운영 공지"), ("news", "서버 등록·변경"), ("ping", "장애·복구")] {
+                    a { href: "https://ap.fediverse.kr/users/{account}", rel: "noreferrer",
+                        strong { "{label}" }
+                        span { "@{account}@ap.fediverse.kr" }
+                    }
+                }
+            }
+            div { class: "footer-links",
+                Link { to:Route::About{}, "fediverse.kr 소개" }
+                Link { to:Route::Apps{}, "앱으로 이용하기" }
+                Link { to:Route::Contact{}, "문의하기" }
+                a { href: "https://github.com/fediverse-kr/fediverse-kr", "GitHub · 의견과 기여" }
+            }
         }
     }
 }
@@ -231,7 +244,7 @@ pub fn Home() -> Element {
             section { class: "landing-hero wrap",
                 div { class: "landing-copy",
                     RandomHeadline {}
-                    p { "연합우주(페디버스)에서는 내 친구가 다른 사이트에 가입했어도 소통할 수 있어요." }
+                    p { "연합우주는 여러 SNS가 서로 연결된 곳이에요. 내가 가입한 곳(서버)에서 다른 서버의 친구를 팔로우하고 새 글에 답할 수 있어요." }
                     div { class: "landing-actions",
                         Link { class: "primary-button landing-learn-link", to: Route::Start {}, aria_label: "연합우주 알아보기", "연합우주 알아보기" }
                         Link { class: "landing-join-link", to: "/servers", "가입할 곳을 찾고 있나요? →" }
@@ -241,11 +254,11 @@ pub fn Home() -> Element {
             }
             crate::directory::pages::LandingStatistics {}
             section { class: "entry-section", div { class: "wrap",
-                h2 { "어디서부터 알아볼까요?" }
+                h2 { "무엇을 하고 싶으세요?" }
                 div { class: "entry-links",
-                    Link { to: Route::Platforms { filters: Default::default() }, class: "entry-link", PanelsTopLeft { size: 23 } h3 { "플랫폼 둘러보기" } p { "다양한 소프트웨어를 살펴보세요." } }
-                    Link { to: Route::Servers { filters: Default::default() }, class: "entry-link", Server { size: 23 } h3 { "가입할 서버 알아보기" } p { "내가 머물 공간을 찾아보세요." } }
-                    Link { to: Route::Start {}, class: "entry-link", Network { size: 23 } h3 { "연합우주 이해하기" } p { "동작 원리를 쉽게 알려드려요." } }
+                    Link { to: Route::Platforms { filters: Default::default() }, class: "entry-link", PanelsTopLeft { size: 23 } h3 { "소프트웨어 비교하기" } p { "사진이나 짧은 글 등 원하는 기능으로 골라요." } }
+                    Link { to: Route::Servers { filters: Default::default() }, class: "entry-link", Server { size: 23 } h3 { "가입할 서버 찾기" } p { "가입을 받는지, 어떤 규칙이 있는지 확인해요." } }
+                    Link { to: Route::Explain { topic: "find".into() }, class: "entry-link", Network { size: 23 } h3 { "친구 팔로우하기" } p { "내 서버에서 친구 주소를 검색하는 법을 봐요." } }
                 }
             } }
         }
@@ -318,6 +331,40 @@ mod tests {
             assert!(render_path(path).contains("href=\"/contact\""));
         }
         assert!(!render_path("/about").contains("아직 연결할 주소는 없습니다"));
+    }
+
+    #[test]
+    fn footer_lists_only_the_three_public_feeds() {
+        for path in ["/", "/start", "/start/find"] {
+            let html = render_path(path);
+            let footer = html
+                .split_once("<footer")
+                .unwrap()
+                .1
+                .split_once("</footer>")
+                .unwrap()
+                .0;
+            assert_eq!(
+                footer
+                    .matches("href=\"https://ap.fediverse.kr/users/")
+                    .count(),
+                3
+            );
+            for (account, label) in [
+                ("notice", "운영 공지"),
+                ("news", "서버 등록·변경"),
+                ("ping", "장애·복구"),
+            ] {
+                assert!(
+                    footer.contains(&format!("href=\"https://ap.fediverse.kr/users/{account}\""))
+                );
+                assert!(
+                    footer.contains(label)
+                        && footer.contains(&format!("@{account}@ap.fediverse.kr"))
+                );
+            }
+            assert!(!footer.contains("@auth") && !footer.contains("/users/auth"));
+        }
     }
 
     #[test]

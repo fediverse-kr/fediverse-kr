@@ -1,5 +1,5 @@
 /* The headline and the independently browsable social scenes share no state. */
-.landing-hero { display: grid; grid-template-columns: minmax(300px, .9fr) minmax(0, 2fr); align-items: center; gap: 46px; padding-block: 72px 64px; }
+.landing-hero { display: grid; grid-template-columns: minmax(300px, .9fr) minmax(0, 2fr); align-items: center; gap: 46px; padding-block: 40px 48px; }
 .landing-copy { min-width: 0; padding-bottom: 40px; }
 .headline-rotation { position: relative; }
 .landing-headline { display: grid; font-size: clamp(36px, 3.45vw, 52px); font-weight: 760; line-height: 1.5; letter-spacing: -.055em; text-wrap: nowrap; }
@@ -39,6 +39,10 @@
 .landing-playback { display: flex; align-items: center; gap: 4px; }
 .landing-playback button { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; }
 .landing-playback button:hover { background: #f0edf9; color: #6253c6; }
+.landing-owners { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 10px; font-size: 14px; font-weight: 650; }
+.landing-owners span { display: flex; gap: 8px; align-items: center; color: var(--accent); }
+.landing-owners span:last-child { color: #386454; }
+.landing-owners span::before { content: ""; width: 8px; height: 8px; background: currentColor; border-radius: 50%; }
 .landing-site-switch { display: none; }
 .landing-demo[data-paused=true] * { animation-play-state: paused !important; }
 .landing-demo[data-scene-transition=in] .landing-windows * { animation-play-state: paused !important; }
@@ -73,8 +77,9 @@
   .timeline-segment { min-height: 44px; }
   .landing-hero { padding-block: 32px; gap: 28px; }
   .landing-headline { font-size: clamp(29px, 8.2vw, 44px); line-height: 1.48; }
-  .landing-copy > p { font-size: 13px; margin-top: 18px; }
-  .landing-actions { align-items: flex-start; flex-direction: column; gap: 0; }
+  .landing-copy > p { font-size: 14px; margin-top: 18px; }
+  .landing-actions { gap: 2px 14px; }
+  .landing-owners { display: none; }
   .landing-join-link { font-size: 14px; }
   .landing-windows { grid-template-columns: minmax(0, 1fr); }
   /* Both clients keep their layout and animation clocks. Only their visibility

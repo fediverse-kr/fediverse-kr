@@ -112,7 +112,7 @@ fn FediverseDefinition() -> Element {
     rsx! {
         header { class: "landing-definition",
             h2 { class: "landing-definition-title", "연합우주(Fediverse)는 각자 운영하는 여러 소셜 서버가 연결된 네트워크입니다." }
-            p { "한 곳에 가입해도, 다른 서버의 사람들과 만나고 대화할 수 있어요." }
+            p { "서버마다 운영자와 이용 규칙은 달라도, 글과 답글을 주고받는 방식은 같아요." }
         }
     }
 }
@@ -178,7 +178,8 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains("한 곳에 가입해도, 다른 서버의 사람들과 만나고 대화할 수 있어요."));
+        assert!(html
+            .contains("서버마다 운영자와 이용 규칙은 달라도, 글과 답글을 주고받는 방식은 같아요."));
         let definition = html.find("landing-definition").expect("definition");
         let statistics = html.find("landing-stat-values").expect("statistics");
         assert!(definition < statistics, "{html}");

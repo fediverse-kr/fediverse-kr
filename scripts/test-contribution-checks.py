@@ -186,7 +186,9 @@ class ContributionChecksTest(unittest.TestCase):
             self.commands(),
             [["test", "--locked", "--target", "x86_64-unknown-linux-gnu",
               "--no-default-features", "--features", "server", "--bin", "fediversekr2",
-              "--", "--include-ignored", "--test-threads=1"]],
+              "--", "--include-ignored", "--test-threads=1",
+              "--skip", "isolated_akkoma_delivery",
+              "--skip", "configured_s3_round_trip_uses_only_one_synthetic_object"]],
         )
         self.assertIn("133 passed", result.stdout)
 

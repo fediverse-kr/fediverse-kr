@@ -50,7 +50,7 @@ pub fn Basics() -> Element {
     let mut step = use_signal(|| 0usize);
     let ready = use_context::<Signal<bool>>()();
     rsx! {
-        document::Title { "한 사이트의 바깥 — fediverse.kr" }
+        document::Title { "연합우주란? — fediverse.kr" }
         document::Stylesheet { href: asset!("/assets/styling/explainer.css") }
         main { id: "content", class: "ex-page",
             ChapterNav { current: Chapter::Basics }
@@ -66,10 +66,10 @@ pub fn Basics() -> Element {
                 div { class: "ex-story-copy",
                     for (index, beat) in BASICS.iter().enumerate() {
                         article { class: "ex-story-step", id: "story-{index}", "data-scroll-step": index,
-                            span { class: "ex-overline", if index == 0 { "한 사이트의 바깥" } else { "0{index+1}" } }
+                            span { class: "ex-overline", if index == 0 { "연합우주란?" } else { "0{index+1}" } }
                             if index == 0 { h1 { "{beat.title}" } } else { h2 { "{beat.title}" } }
                             p { "{beat.line}" }
-                            if index == 0 { span { class: "ex-scroll-hint", ArrowDown { size: 17 } "천천히 내려보세요" } }
+                            if index == 0 { span { class: "ex-scroll-hint", ArrowDown { size: 17 } "아래로 스크롤하거나 다음을 누르세요" } }
                         }
                     }
                 }
@@ -83,12 +83,12 @@ pub fn Basics() -> Element {
                                 button { disabled: !ready, aria_label: beat.title.replace('\n', " "), aria_pressed: step()==i, onclick: move |_| scroll_to(i), span {} }
                             }
                         }
-                        button { class: "ex-icon-button", disabled: !ready, aria_label: if step()==4 { "처음 장면" } else { "다음 장면" }, onclick: move |_| scroll_to((step()+1)%5), if step()==4 { RotateCcw { size: 17 } } else { ArrowDown { size: 17 } } }
+                        button { class: "ex-icon-button", disabled: !ready, aria_label: if step()==4 { BASICS[step()].action.to_string() } else { format!("다음: {}", BASICS[step()].action) }, onclick: move |_| scroll_to((step()+1)%5), if step()==4 { "처음" RotateCcw { size: 17 } } else { "다음" ArrowDown { size: 17 } } }
                     }
                 }
             }
             div { class: "wrap ex-after-story",
-                p { class: "ex-one-line", "다른 곳에 또 가입할 필요 없이, 내 공간에서." }
+                p { class: "ex-one-line", "친구가 쓰는 서버에 따로 가입할 필요는 없어요." }
                 ChapterLinks { current: Chapter::Basics }
                 FinePrint { chapter: Chapter::Basics }
             }
@@ -109,8 +109,8 @@ fn scroll_to(index: usize) {
 
 #[component]
 fn BasicStage(step: usize) -> Element {
-    rsx! { div { class: "ex-basic-stage", "data-scene": step, aria_label: "같은 대화의 바깥을 보여주는 장면",
-        div { class: "ex-stage-eyebrow", if step==0 { "슈나의 타임라인" } else if step<3 { "각자 가입한 곳에서, 같은 대화" } else { "SNS와 개인 블로그도" } }
+    rsx! { div { class: "ex-basic-stage", "data-scene": step, aria_label: "서로 다른 두 서버에서 보는 같은 대화",
+        div { class: "ex-stage-eyebrow", if step==0 { "슈나의 홈" } else if step<3 { "각자 가입한 곳에서, 같은 대화" } else { "SNS와 개인 블로그도" } }
         div { class: "ex-basic-dog",
             SiteWindow { density: "compact", site: Site::Dog, viewer: Person::Shuna,
                 if step < 3 {
@@ -121,14 +121,14 @@ fn BasicStage(step: usize) -> Element {
                     SocialPost { author: Person::Shuna.index(), body: "이 글 읽고 저도 산책 나왔어요.", reply_to: Person::Soup.name() }
                 }
             }
-            div { class: "ex-site-owner", "내가 가입한 곳" }
+            div { class: "ex-site-owner", "슈나가 가입한 곳" }
         }
         div { class: "ex-basic-cat", inert: step==0 || step>=3, aria_hidden: step==0 || step>=3,
             SiteWindow { density: "compact", site: Site::Cat, viewer: Person::Patricia,
                 SocialPost { author: Person::Shuna.index(), body: GREETING, reveal_address: true }
                 SocialPost { author: Person::Patricia.index(), body: REPLY, reply_to: Person::Shuna.name(), highlighted: step==1, reveal_address: true }
             }
-            div { class: "ex-site-owner", "페트리샤가 가입한 곳 · 운영자도 따로" }
+            div { class: "ex-site-owner", "페트리샤가 가입한 곳" }
         }
         div { class: "ex-basic-blog", inert: step<3, aria_hidden: step<3,
             SiteWindow { density: "compact", site: Site::Blog, viewer: Person::Soup,
@@ -140,9 +140,9 @@ fn BasicStage(step: usize) -> Element {
         }
         if step==2 {
             div { class: "ex-address-reveal",
-                div { span { "누구" } span { "어디" } }
+                div { span { "아이디" } span { "서버 주소" } }
                 p { b { "@patricia" } b { "@cat.tower" } }
-                small { "내 사이트에서 이 주소를 검색하면 돼요." }
+                small { "내 서버에서 전체 주소를 검색해요." }
             }
         }
         if step==4 { div { class: "ex-fedi-reveal", span { "연합우주" } small { "Fediverse" } } }
@@ -175,7 +175,7 @@ fn Episode(chapter: Chapter) -> Element {
                             span { class: "ex-overline", if index==0 { "{chapter.name()}" } else { "0{index+1}" } }
                             if index==0 { h1 { "{beat.title}" } } else { h2 { "{beat.title}" } }
                             p { "{beat.line}" }
-                            if index==0 { span { class: "ex-scroll-hint", ArrowDown { size: 17 } "천천히 내려보세요" } }
+                            if index==0 { span { class: "ex-scroll-hint", ArrowDown { size: 17 } "아래로 스크롤하거나 다음을 누르세요" } }
                         }
                     }
                 }
@@ -197,14 +197,14 @@ fn Episode(chapter: Chapter) -> Element {
                                 button { disabled: !ready, aria_label: beat.title.replace('\n', " "), aria_pressed: step()==i, onclick: move |_| scroll_to(i), span {} }
                             }
                         }
-                        button { class: "ex-icon-button", disabled: !ready, aria_label: story[step()].action, onclick: move |_| scroll_to(next_step(step(), story.len())), if step()+1==story.len() { RotateCcw { size: 17 } } else { ArrowDown { size: 17 } } }
+                        button { class: "ex-icon-button", disabled: !ready, aria_label: if step()+1==story.len() { story[step()].action.to_string() } else { format!("다음: {}", story[step()].action) }, onclick: move |_| scroll_to(next_step(step(), story.len())), if step()+1==story.len() { "처음" RotateCcw { size: 17 } } else { "다음" ArrowDown { size: 17 } } }
                     }
                 }
             }
             div { class: "wrap ex-after-story",
                 p { class: "ex-scope-note", match chapter {
-                    Chapter::Delivery=>"새 공개 글의 대표 경로예요. 멘션·재공유 등 다른 경로도 있어요.",
-                    Chapter::Visibility=>"멘션 없는 새 글의 예시예요. 공개범위는 암호화가 아니며, 받은 사람은 복사할 수 있어요.",
+                    Chapter::Delivery=>"공개 범위는 누가 글을 읽을 수 있는지 정해요. 다른 사람이 공개 글을 공유하면 더 많은 서버로 퍼질 수 있어요.",
+                    Chapter::Visibility=>"아무도 태그하지 않은 글로 비교했어요. 공개 범위를 좁혀도 읽은 사람이 글을 복사할 수 있어요.",
                     Chapter::Find=>"연결을 허용하는 서버의 예시예요. 검색과 팔로우가 바로 되지 않을 수도 있어요.",
                     Chapter::Moving=>"이사 기능을 서로 지원하는 계정의 예시예요. 옛 계정을 먼저 삭제하지 마세요.",
                     _=>"여기서 연결을 끊어도 상대 사이트가 삭제되지는 않아요.",
@@ -236,20 +236,20 @@ fn DeliveryScene(step: usize) -> Element {
             ViewerLabel { person: Person::Shuna, relation: "슈나의 서버 · 글을 쓴 곳" }
             SiteWindow { density: "compact", site: Site::Dog, viewer: Person::Shuna,
                 SocialPost { author: Person::Shuna.index(), body: GREETING, reveal_address: true, highlighted: step<2 }
-                div { class: "ex-small-status", if step==0 { "새 공개 글 활동 생성" } else { "슈나의 서버에 있는 원본 글" } }
+                div { class: "ex-small-status", if step==0 { "슈나가 글을 올렸어요" } else { "슈나의 서버에 있는 원본 글" } }
                 SocialPost { author: Person::Golden.index(), body: "산책 다녀와서 먹는 간식이 최고." }
             }
             div { class: "ex-delivery-route", "data-active": step==1,
                 span { "슈나의 서버" }
-                strong { if step==1 { "팔로워 관계를 따라 배달" } else if step==2 { "팔로워 관계 없음 · 자동 배달 안 함" } else if step==3 { "글 주소로 별도 요청" } else { "새 글을 보낼 곳 확인" } }
+                strong { if step==1 { "팔로워가 있는 냥냥.타워로 보내요" } else if step==2 { "추억.사진에는 팔로워가 없어요" } else if step==3 { "필름이 주소를 열어 봐요" } else { "어느 서버로 보낼까요?" } }
             }
         }
         div { class: "ex-perspective ex-perspective-result", key: "delivery-{step}",
             if step==0 {
                 ViewerLabel { person: Person::Shuna, relation: "새 공개 글의 출발점" }
-                SiteWindow { density: "compact", site: Site::Dog, viewer: Person::Shuna, heading: "새 글 활동",
+                SiteWindow { density: "compact", site: Site::Dog, viewer: Person::Shuna, heading: "공개 글",
                     SocialPost { author: Person::Shuna.index(), body: GREETING, reveal_address: true, highlighted: true }
-                    div { class: "ex-small-status", "관련 팔로워·수신자 관계가 있는 서버를 확인해요" }
+                    div { class: "ex-small-status", "슈나를 팔로우하는 사람은 어느 서버에 있을까요?" }
                 }
             } else if step==1 {
                 ViewerLabel { person: Person::Patricia, relation: "다른 서버 · 슈나를 팔로우함" }
@@ -324,17 +324,17 @@ fn ChapterLinks(current: Chapter) -> Element {
         h2 { if current==Chapter::Basics { "그럼, 이런 때는요?" } else { "다른 상황도 궁금하다면" } }
         div { for chapter in Chapter::ALL {
             if chapter != current {
-                Link { to: route(chapter), span { "0{chapter.index()+1}" } div { strong { match chapter { Chapter::Basics=>"처음의 큰 그림으로", Chapter::Delivery=>"내 글, 전 세계에 뿌려질까요?", Chapter::Visibility=>"같은 서버면 다 볼 수 있나요?", Chapter::Boundaries=>"연결하고 싶지 않다면?", Chapter::Find=>"다른 곳의 친구는 어떻게 찾죠?", Chapter::Moving=>"나중에 옮길 수도 있나요?" } } small { "{chapter.name()}" } } ArrowRight { size: 18 } }
+                Link { to: route(chapter), span { "0{chapter.index()+1}" } div { strong { match chapter { Chapter::Basics=>"다른 서버끼리 어떻게 대화하나요?", Chapter::Delivery=>"내 공개 글이 모두의 홈에 뜨나요?", Chapter::Visibility=>"같은 서버면 다 볼 수 있나요?", Chapter::Boundaries=>"뮤트와 차단은 어떻게 다른가요?", Chapter::Find=>"다른 곳의 친구는 어떻게 찾죠?", Chapter::Moving=>"나중에 옮길 수도 있나요?" } } small { "{chapter.name()}" } } ArrowRight { size: 18 } }
             }
         } }
-        p { "감이 왔다면 " Link { to: Route::Servers { filters: Default::default() }, "가입할 서버 찾기" } span { " · " } Link { to: Route::Platforms { filters: Default::default() }, "소프트웨어 둘러보기" } }
+        p { "이제 시작해 볼까요? " Link { to: Route::Servers { filters: Default::default() }, "가입할 서버 찾기" } span { " · " } Link { to: Route::Platforms { filters: Default::default() }, "소프트웨어 둘러보기" } }
     } }
 }
 
 #[component]
 fn FinePrint(chapter: Chapter) -> Element {
     rsx! { details { class: "ex-fine-print",
-        summary { "조금 더 정확히 알아두려면" }
+        summary { "예외와 참고 자료" }
         match chapter {
             Chapter::Basics => rsx! {
                 p { "사이트들이 공통 규약으로 글과 활동을 주고받아요. 대표적인 규약이 ActivityPub입니다. 일반 홈페이지가 저절로 연결되는 건 아니고, 연합 기능과 연결을 허용하는 운영 정책이 필요해요." }
@@ -347,7 +347,7 @@ fn FinePrint(chapter: Chapter) -> Element {
             Chapter::Visibility => rsx! {
                 p { "Mastodon의 공개·팔로워·조용한 공개를 단순화한 예시예요. 팔로워 글에 멘션된 사람도 읽을 수 있으므로 이 장면에는 멘션을 넣지 않았어요. 원치 않는 팔로우를 막으려면 승인 설정도 확인하세요." }
                 p { "지정한 사람에게 보내는 비공개 멘션도 종단간 암호화된 비밀 편지가 아니에요. 운영자의 기술적 접근이나 수신자의 복사를 막지 못해요. 이 데모는 게시 전 선택이며 이미 공개한 글을 회수하는 기능이 아닙니다." }
-                a { href: "https://docs.joinmastodon.org/user/posting/", target: "_blank", rel: "noopener noreferrer", "Mastodon 공개범위 설명" }
+                a { href: "https://docs.joinmastodon.org/user/posting/", target: "_blank", rel: "noopener noreferrer", "Mastodon 공개 범위 설명" }
             },
             Chapter::Boundaries => rsx! {
                 p { "Mastodon 기준의 뮤트·계정 차단·운영자 Suspend 예시예요. 개인의 서버 숨김과 운영자의 연결 중단은 범위가 달라요. 차단은 상대 서버나 인터넷 전체에서 글을 지우지 않으며, 공개 웹 열람까지 완전히 막는 보장도 아니에요." }
@@ -356,7 +356,7 @@ fn FinePrint(chapter: Chapter) -> Element {
             },
             Chapter::Find => rsx! {
                 p { "여기서는 전체 계정 주소로 검색한 뒤 팔로우하는 예시를 보여줘요. 이름만 검색하면 내 서버가 아직 모르는 계정은 못 찾을 수 있어요. 상대 프로필 URL로 검색할 수도 있고, 연결 제한이나 상대 서버의 상태에 따라 실패할 수 있어요." }
-                p { "승인하지 않는 계정은 바로 팔로우가 성립할 수 있어요. 팔로우 전의 옛 글까지 홈으로 모두 복사되는 것은 아닙니다." }
+                p { "승인이 필요 없는 계정이라면 누르는 즉시 팔로우할 수 있어요. 팔로우 전의 옛 글까지 홈으로 모두 복사되는 것은 아닙니다." }
                 a { href:"https://docs.joinmastodon.org/user/network/", target:"_blank", rel:"noopener noreferrer", "Mastodon의 주소 검색과 팔로우" }
             },
             Chapter::Moving => rsx! {
@@ -377,7 +377,7 @@ fn EmptyPost(#[props(default = "표시할 글이 없어요".into())] text: Strin
 #[component]
 fn FindScene(step: usize) -> Element {
     rsx! { div { class:"ex-scene-pair ex-find-scene",
-        div { class:"ex-perspective", ViewerLabel { person:Person::Shuna, relation:"내가 가입한 곳" }
+        div { class:"ex-perspective", ViewerLabel { person:Person::Shuna, relation:"슈나가 가입한 곳" }
             SiteWindow { site:Site::Dog, viewer:Person::Shuna, density:"compact", heading:if step==2 {"홈"}else{"검색"},
                 if step<2 {
                     div { class:"ex-search-field", span { "검색" } strong { "@patricia@cat.tower" } }

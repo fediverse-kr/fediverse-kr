@@ -1,0 +1,77 @@
+name: Project checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  docs:
+    name: Documentation and project checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pandoc
+      - run: python3 scripts/check_docs.py
+      - name: Test contribution, navigation, source sync and notices tools
+        run: |
+          for test in scripts/test-*.py; do python3 "$test"; done
+
+  web:
+    name: Browser (WASM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features web --bin fediversekr2
+
+  server:
+    name: Server, PostgreSQL and federation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq-dev postgresql-16
+      - name: Run server tests with a disposable database
+        env:
+          PGUSER: fedkr_test
+          PGHOST: 127.0.0.1
+          PGPORT: '16439'
+          FEDKR_TEST_DATABASE_URL: postgresql://fedkr_test@127.0.0.1:16439/fedkr_test
+        run: |
+          set -eu
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          # Legacy import tests require actual loopback on both ends of the connection.
+          data="$RUNNER_TEMP/fedkr-pg"
+          initdb -D "$data" -U "$PGUSER" -A trust --encoding=UTF8 --locale=C
+          pg_ctl -D "$data" -l "$RUNNER_TEMP/postgres.log" -o "-h $PGHOST -p $PGPORT -k $RUNNER_TEMP" -w start
+          trap 'pg_ctl -D "$data" -m fast -w stop' EXIT
+          createdb fedkr_test
+          python3 scripts/check-contribution.py database
+      - name: Test federation with and without publishing
+        run: |
+          cargo test --locked --target x86_64-unknown-linux-gnu -p fedkr-federation --all-targets
+          cargo test --locked --target x86_64-unknown-linux-gnu -p fedkr-federation --all-targets --features publish

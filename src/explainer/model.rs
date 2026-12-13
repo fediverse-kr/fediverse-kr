@@ -30,12 +30,12 @@ impl Chapter {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Basics => "한 사이트의 바깥",
-            Self::Delivery => "글이 닿는 곳",
-            Self::Visibility => "누구에게 보일까",
-            Self::Boundaries => "연결과 거리두기",
-            Self::Find => "주소로 만나기",
-            Self::Moving => "다른 곳으로 이사",
+            Self::Basics => "연합우주란?",
+            Self::Delivery => "글이 가는 곳",
+            Self::Visibility => "공개 범위",
+            Self::Boundaries => "뮤트와 차단",
+            Self::Find => "친구 찾기",
+            Self::Moving => "계정 이사",
         }
     }
     pub fn index(self) -> usize {
@@ -57,120 +57,121 @@ pub struct Beat {
 }
 pub const BASICS: [Beat; 5] = [
     Beat {
-        title: "평범한\nSNS 같죠.",
-        line: "글을 쓰고 팔로우하고 답장하는 곳이에요.",
-        action: "화면 바깥으로",
+        title: "둘은 같은 서버를\n쓸까요?",
+        line: "슈나가 같이 산책할 사람을 찾자 페트리샤가 답글을 달았어요.",
+        action: "두 사람의 서버 보기",
     },
     Beat {
-        title: "그런데 이 친구는,\n여기 회원이 아니에요.",
-        line: "서로 따로 운영되는 사이트, ‘서버’가 달라요.",
-        action: "주소 살펴보기",
+        title: "두 사람은\n다른 곳에 가입했어요",
+        line:
+            "슈나는 멍멍.개집, 페트리샤는 냥냥.타워 회원이에요. 두 서버가 글과 답글을 주고받았어요.",
+        action: "계정 주소 보기",
     },
     Beat {
-        title: "이름 뒤에,\n사는 곳이 붙어요.",
-        line: "이메일처럼 다른 사이트 사람도 주소로 찾아요.",
-        action: "작은 집도 만나보기",
+        title: "주소를 보면\n어느 서버인지 알아요",
+        line: "@patricia@cat.tower에서 patricia는 아이디, cat.tower는 가입한 서버예요.",
+        action: "블로그 댓글 보기",
     },
     Beat {
-        title: "혼자 꾸린 작은 집도\n함께 이야기해요.",
-        line: "연합 기능이 있는 개인 블로그도 연결돼요.",
-        action: "조금 더 넓게",
+        title: "SNS 답글이\n블로그 댓글로",
+        line: "슈나가 홈에서 곰국의 글에 답했어요. 연합 기능을 켠 곰국의 블로그에 댓글이 달렸어요.",
+        action: "연합우주란?",
     },
     Beat {
-        title: "사이트는 각자의 것.\n대화는 함께.",
-        line: "이렇게 이어진 공간을 연합우주라고 불러요.",
-        action: "다른 상황 살펴보기",
+        title: "이렇게 연결된 곳이\n연합우주예요",
+        line: "서로 다른 운영자가 맡은 서버들이 공통 규칙에 따라 글과 답글을 주고받아요.",
+        action: "처음 장면으로",
     },
 ];
 pub fn beats(chapter: Chapter) -> &'static [Beat] {
     match chapter {
         Chapter::Delivery => &[
             Beat {
-                title: "슈나의 서버에서,\n새 공개 글이 생겼어요.",
-                line: "슈나가 글을 올리면 슈나의 서버가 새 글 활동을 만들어요.",
-                action: "어디로 보내는지 보기",
+                title: "공개 글은 모두의\n홈에 뜰까요?",
+                line: "슈나가 산책할 사람을 찾는 글을 공개로 올렸어요. 먼저 슈나의 서버에 글이 생겨요.",
+                action: "팔로워의 홈 보기",
             },
             Beat {
-                title: "팔로워가 있는 서버로,\n새 글을 배달해요.",
-                line: "페트리샤가 팔로우하므로 슈나의 서버가 냥냥.타워로 보내요.",
-                action: "팔로워가 없는 서버는?",
+                title: "팔로우하면\n홈에 떠요",
+                line: "페트리샤가 슈나를 팔로우해요. 그래서 슈나의 서버가 냥냥.타워로 글을 보내요.",
+                action: "팔로우하지 않은 사람의 홈 보기",
             },
             Beat {
-                title: "팔로워가 없다면,\n그 홈에는 배달하지 않아요.",
-                line: "필름은 팔로우하지 않아 필름의 서버에 새 글이 배달되지 않아요.",
-                action: "공개 글 주소를 열면?",
+                title: "필름의 홈에는\n글이 안 보여요",
+                line: "필름이 쓰는 서버에는 슈나의 팔로워가 없어요. 그래서 이 글은 배달되지 않았어요.",
+                action: "글 주소 열기",
             },
             Beat {
-                title: "주소로 공개 글을\n나중에 가져올 수 있어요.",
-                line: "홈 배달과 공개 글을 주소로 가져오는 일은 서로 다른 경로예요.",
+                title: "글 주소를 열면\n읽을 수 있어요",
+                line: "필름도 공개 글의 주소를 알면 홈에 뜨지 않은 글을 읽을 수 있어요.",
                 action: "처음 장면으로",
             },
         ],
         Chapter::Visibility => &[
             Beat {
-                title: "공개 글은,\n팔로워가 아니어도 읽어요.",
-                line: "같은 글을 두 사람이 열어봅니다.",
+                title: "공개 글은 누구나\n읽을 수 있어요",
+                line: "슈나를 팔로우한 페트리샤도, 팔로우하지 않은 골댕도 글을 열어 볼 수 있어요.",
                 action: "팔로워에게만 쓴다면?",
             },
             Beat {
-                title: "같은 서버여도,\n팔로워가 아니면 못 봐요.",
-                line: "다른 서버의 팔로워는 볼 수 있고요.",
-                action: "그럼, 조용한 공개는?",
+                title: "팔로워에게만\n보내면요?",
+                line: "다른 서버의 페트리샤는 볼 수 있지만, 같은 서버의 골댕은 슈나를 팔로우하지 않아 못 봐요.",
+                action: "조용한 공개 보기",
             },
             Beat {
-                title: "조용한 공개도,\n공개는 공개예요.",
-                line: "공개 목록에 안 올려도, 글 주소로는 읽을 수 있어요.",
+                title: "조용한 공개도\n비밀 글은 아니에요",
+                line: "공개 목록에는 나오지 않아도 주소를 아는 사람은 글을 읽을 수 있어요.",
                 action: "처음 장면으로",
             },
         ],
         Chapter::Find => &[
             Beat {
-                title: "친구는 다른 곳에.\n검색은 내 사이트에서.",
-                line: "이름만 말고 @patricia@cat.tower 전체 주소로 검색해요.",
-                action: "검색 결과 보기",
+                title: "친구 주소를\n내 서버에서 검색해요",
+                line: "슈나가 멍멍.개집 검색창에 친구의 전체 주소인 @patricia@cat.tower를 입력해요.",
+                action: "팔로우 요청 보기",
             },
             Beat {
-                title: "여기서 누른 팔로우가,\n그곳에 도착해요.",
-                line: "승인제 계정이라면, 상대가 수락할 때까지 기다려요.",
+                title: "프로필에서\n팔로우를 눌러요",
+                line: "페트리샤는 팔로우 요청을 직접 승인해요. 수락할 때까지 기다려요.",
                 action: "수락한 다음 보기",
             },
             Beat {
-                title: "이제 내 홈에서\n새 글을 만나요.",
-                line: "냥냥.타워에 새로 가입하지 않았는데도요.",
+                title: "이제 내 홈에서\n친구 글을 읽어요",
+                line: "슈나는 냥냥.타워에 가입하지 않고도 멍멍.개집에서 페트리샤의 새 글을 봐요.",
                 action: "처음 장면으로",
             },
         ],
         Chapter::Moving => &[
             Beat {
-                title: "사는 곳을\n바꾸고 싶다면.",
-                line: "먼저 옮겨갈 곳에 새 계정을 준비해요.",
-                action: "새 계정 준비 보기",
+                title: "옮겨 갈 서버에\n먼저 가입해요",
+                line: "슈나가 냥냥.타워에 새 계정을 만들었어요. 멍멍.개집의 옛 계정은 아직 필요해요.",
+                action: "두 계정 연결하기",
             },
             Beat {
-                title: "두 계정이 모두\n내 것인지 확인하고.",
-                line: "새 계정에 옛 주소를 등록한 뒤 옛 계정에서 이사해요.",
-                action: "이사 뒤의 모습 보기",
+                title: "새 계정에 옛 주소를\n등록해요",
+                line: "그런 다음 옛 계정으로 돌아가 새 주소를 입력하고 이사를 시작해요.",
+                action: "이사 후 확인하기",
             },
             Beat {
-                title: "팔로워는 새 주소로.\n옛 글은 옛집에.",
-                line: "이사를 지원하는 계정의 예시예요. 모든 자료가 옮겨지지는 않아요.",
+                title: "예전 글은\n옛 계정에 남아요",
+                line: "이사를 지원하는 서버의 팔로워는 새 계정으로 옮겨 오지만, 게시물은 따라오지 않아요.",
                 action: "처음 장면으로",
             },
         ],
         _ => &[
             Beat {
-                title: "내가 뮤트해도,\n이웃의 화면은 그대로.",
-                line: "슈나만 페트리샤의 글을 안 보기로 했어요.",
-                action: "차단이라면?",
+                title: "뮤트하면 내 홈에서\n글이 사라져요",
+                line: "슈나가 페트리샤를 뮤트했어요. 팔로우는 그대로고 골댕의 화면도 바뀌지 않아요.",
+                action: "계정 차단과 비교하기",
             },
             Beat {
-                title: "차단은,\n내 관계를 끊어요.",
-                line: "서로의 팔로우는 끊기지만, 골댕의 관계는 그대로예요.",
-                action: "서버 운영자가 차단한다면?",
+                title: "차단하면 서로의\n팔로우가 끊겨요",
+                line: "슈나가 페트리샤를 차단해도 골댕은 여전히 페트리샤를 팔로우해요.",
+                action: "서버 차단과 비교하기",
             },
             Beat {
-                title: "운영자가 연결을 끊으면,\n이웃도 영향을 받아요.",
-                line: "같은 서버의 골댕도 그곳의 글을 받지 못해요.",
+                title: "서버끼리 연결을\n끊으면요?",
+                line: "멍멍.개집 운영자가 냥냥.타워를 차단하면 슈나와 골댕 모두 그 서버의 새 글을 받지 못해요.",
                 action: "처음 장면으로",
             },
         ],
@@ -203,6 +204,15 @@ pub fn keeps_follow(boundary: Boundary, is_actor: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn basics_links_the_same_reply_to_two_servers_and_a_searchable_address() {
+        assert!(BASICS[0].line.contains("페트리샤") && BASICS[0].line.contains("슈나"));
+        assert!(BASICS[1].line.contains("멍멍.개집") && BASICS[1].line.contains("냥냥.타워"));
+        assert!(BASICS[2].line.contains("@patricia@cat.tower"));
+        assert!(BASICS[4].title.contains("연합우주"));
+        assert!(BASICS[4].line.contains("서버") && BASICS[4].line.contains("규칙"));
+    }
+
     #[test]
     fn restricted_example_is_about_relationship_not_site() {
         assert!(!can_read(Visibility::Followers, false));

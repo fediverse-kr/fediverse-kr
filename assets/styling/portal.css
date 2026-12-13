@@ -772,16 +772,35 @@ input {
   text-underline-offset: 5px;
 }
 .site-footer {
-  display: flex;
-  align-items: center;
-  gap: 26px;
   padding-block: 30px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
 }
-.site-footer > span:first-child {
-  font-weight: 700;
-  color: var(--ink);
+.public-feeds {
+  display: grid;
+  grid-template-columns: 1.3fr repeat(3, 1fr);
+  align-items: center;
+  gap: 12px 24px;
+  padding-block: 20px;
+  border-block: 1px solid var(--line);
+}
+.public-feeds strong { display: block; color: var(--ink); font-weight: 650; font-size: 15px; }
+.public-feeds p, .public-feeds span { display: block; margin: 4px 0 0; word-break: keep-all; overflow-wrap: anywhere; }
+.public-feeds a { padding-block: 6px; color: var(--accent); }
+.footer-links { display: flex; flex-wrap: wrap; gap: 0 24px; margin-top: 12px; }
+.footer-links a { display: inline-flex; align-items: center; min-height: 44px; }
+.site-footer a:hover, .site-footer a:focus-visible { text-decoration: underline; text-underline-offset: 4px; }
+@media (max-width: 940px) {
+  .public-feeds { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .public-feeds > div { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  .public-feeds { grid-template-columns: 1fr; gap: 0; }
+  .public-feeds > div { margin-bottom: 10px; }
+  .public-feeds a { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; justify-content: space-between; min-height: 44px; }
+  .public-feeds a strong { font-size: 14px; }
+  .public-feeds span { font-size: 12px; margin: 0; }
+  .footer-links { gap: 0 16px; }
 }
 .prototype-label {
   margin-left: auto;
@@ -1465,12 +1484,6 @@ input {
   .directory-help > .text-link {
     margin-left: 0;
   }
-  .site-footer {
-    gap: 18px;
-  }
-  .site-footer p {
-    font-size: 11px;
-  }
 }
 @media (max-width: 800px) {
   .home-hero {
@@ -1575,14 +1588,8 @@ input {
   .address-example strong {
     font-size: 21px;
   }
-  .site-footer {
-    flex-wrap: wrap;
-  }
   .prototype-label {
     margin-left: 0;
-  }
-  .site-footer p {
-    margin-left: auto;
   }
 }
 @media (max-width: 560px) {
@@ -1728,15 +1735,6 @@ input {
   }
   .entry-section h2 {
     font-size: 18px;
-  }
-  .site-footer {
-    gap: 10px;
-    padding-block: 25px;
-  }
-  .site-footer p {
-    margin-left: 0;
-    width: 100%;
-    order: 2;
   }
   .prototype-label {
     margin-left: auto;

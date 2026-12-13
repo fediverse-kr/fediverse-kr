@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run contribution gates locally; GitHub CI/Actions is not used."""
+"""Run the local contribution gates and the disposable PostgreSQL suite used in CI."""
 
 import argparse
 import os
@@ -129,7 +129,10 @@ def database():
     environment["FEDKR_TEST_DATABASE_URL"] = disposable_database_url()
     run(
         cargo_graph("test", test_target(), "server")
-        + ["--bin", "fediversekr2", "--", "--include-ignored", "--test-threads=1"],
+        # The two other ignored tests require isolated external services, not PostgreSQL.
+        + ["--bin", "fediversekr2", "--", "--include-ignored", "--test-threads=1",
+           "--skip", "isolated_akkoma_delivery",
+           "--skip", "configured_s3_round_trip_uses_only_one_synthetic_object"],
         require_tests=True,
         environment=environment,
     )

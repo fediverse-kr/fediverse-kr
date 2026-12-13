@@ -75,7 +75,7 @@ async (page) => {
         for (const topic of ['','delivery','visibility','boundaries','find','moving']) {
             await open('/start'+(topic?'/'+topic:''));
             await page.waitForFunction(()=>!!window.__fedkrExplainerScroll);
-            const steps = topic ? 3 : 5;
+            const steps = topic === 'delivery' ? 4 : topic ? 3 : 5;
             for(let step=0;step<steps;step++) {
                 await page.getByRole('group',{name:'장면 바로 보기'}).getByRole('button').nth(step).click();
                 await page.waitForFunction(i=>document.querySelector('#ex-scrolly')?.dataset.step===String(i),step);
@@ -88,7 +88,7 @@ async (page) => {
                     if(topic==='find') check(`${width} find ${step} only active app`, await page.locator('.ex-find-scene .ex-perspective:visible').count()===1);
                 }
                 if(!topic&&step===3) check(`${width} basics soup avatar loads`,await page.locator('img.social-avatar[src*="soup-"]').evaluateAll(images=>images.some(image=>image.complete&&image.naturalWidth>0)));
-                if(topic==='delivery'&&step===1) check(`${width} delivery film avatar loads`,await page.locator('img.social-avatar[src*="film-"]').evaluateAll(images=>images.some(image=>image.complete&&image.naturalWidth>0)));
+                if(topic==='delivery'&&step===2) check(`${width} delivery film avatar loads`,await page.locator('img.social-avatar[src*="film-"]').evaluateAll(images=>images.some(image=>image.complete&&image.naturalWidth>0)));
             }
             if(topic==='find'||topic==='moving') await page.screenshot({path:`output/playwright/${topic}-${width}.png`});
         }

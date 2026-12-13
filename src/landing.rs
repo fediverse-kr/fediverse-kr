@@ -5,9 +5,9 @@ use lucide_dioxus::{ArrowLeft, ArrowRight, Pause, Play};
 
 const HEADLINES: [[&str; 3]; 4] = [
     ["다른 서버의", "내 친구를", "구독해요."],
-    ["난 이 서버", "넌 저 서버", "우리 맞팔하자"],
+    ["가입은 한 곳에,", "팔로우는", "다른 곳까지."],
     ["서버는 달라도", "우리 이야기는", "이어져요."],
-    ["내가 고른 곳", "다른 곳 친구도", "만나요."],
+    ["친구의 블로그,", "내 홈에서", "읽어요."],
 ];
 const HEADLINE_HOLD_SECONDS: u16 = 20;
 const HEADLINE_FADE_MS: u32 = 700;
@@ -22,20 +22,20 @@ const SCENES: [&str; 3] = [
 ];
 const CAPTIONS: [[&str; 4]; 3] = [
     [
-        "새로 가입한 슈나가 첫 인사를 써요",
-        "첫 인사가 다른 서버에도 보여요",
-        "다른 서버의 페트리샤도 답글을 써요",
-        "슈나의 서버에도 환영 인사가 도착해요",
+        "슈나가 멍멍.개집에 첫인사를 올려요",
+        "슈나를 팔로우한 페트리샤의 홈에도 글이 떠요",
+        "페트리샤는 냥냥.타워에서 답글을 써요",
+        "슈나는 멍멍.개집에서 답글을 읽어요",
     ],
     [
-        "사진을 고르고 함께 올릴 글을 써요",
-        "구독한 사진이 내 타임라인에 보여요",
+        "필름이 추억.사진에 산책 사진을 올려요",
+        "필름을 팔로우한 슈나의 홈에 사진이 떠요",
         "슈나는 쓰던 앱에서 답글을 써요",
         "사진 앱에도 슈나의 답글이 도착해요",
     ],
     [
         "곰국이 블로그에 새로운 글을 써요",
-        "구독한 블로그 글이 타임라인에 보여요",
+        "블로그를 구독한 슈나의 홈에 새 글이 떠요",
         "슈나는 쓰던 SNS에서 감상을 남겨요",
         "블로그에도 슈나의 답글이 도착해요",
     ],
@@ -241,6 +241,10 @@ pub fn LandingDemo() -> Element {
         section { class: "landing-demo", "data-paused": paused(), "data-scene": scene(), "data-tick": elapsed, "data-step": step, "data-complete": finished, "data-scene-transition": scene_fade().phase(),
             style: "--scene-fade-out: {u16::from(SCENE_FADE_OUT_TICKS) * 100}ms; --scene-fade-in: {u16::from(SCENE_FADE_IN_TICKS) * 100}ms",
             aria_label: "연합우주 이용 장면",
+            div { class: "landing-owners",
+                span { "슈나의 서버" }
+                span { "{USERS[scene() + 2].name}의 " if scene() == 2 { "블로그" } else { "서버" } }
+            }
             div { class: "landing-site-switch", role: "group", aria_label: "모바일에서 볼 사이트",
                 button { disabled: !ready, aria_pressed: !side, onclick: move |_| { side_override.set(Some(false)); paused.set(true); }, "{SITES[0].name}" }
                 button { disabled: !ready, aria_pressed: side, onclick: move |_| { side_override.set(Some(true)); paused.set(true); }, "{SITES[scene() + 1].name}" }
@@ -313,7 +317,7 @@ fn LandingWindow(remote: bool, scene: usize, tick: u16, visible: bool) -> Elemen
         tick.saturating_sub(REPLY_CLICK)
     };
     let reply_body = match scene {
-        0 => "멍멍이가 또 하나 늘었네용",
+        0 => "반가워요! 냥냥.타워에서 인사드려요.",
         1 => "산책길에 이런 이웃이! 🐾",
         _ => "내일은 저도 천천히 걸어볼래요.",
     };

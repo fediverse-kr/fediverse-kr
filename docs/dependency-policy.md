@@ -1,75 +1,53 @@
-# Dependency and contribution checks
+# 의존성 정책과 검사 방법
 
-`scripts/check-contribution.py` is the local verification entrypoint. GitHub CI/Actions is not configured or run: the maintainer verifies, builds, and deploys directly from the maintainer environment. The checker intentionally checks only the supported build graphs, rather than `--all-features` (which would pull unsupported desktop and mobile dependencies):
+[GitHub CI](github-contributions.md)와 별도로 지원 대상 전체의 의존성을 점검합니다. 운영 키는 필요하지 않습니다.
 
-- `wasm32-unknown-unknown` with `web`
-- `aarch64-unknown-linux-gnu` with `server`
-- `x86_64-unknown-linux-gnu` with `server`
+## Linux 준비
 
-## Linux setup
-
-Install stable Rust via [rustup](https://rustup.rs/) and Python 3. On Ubuntu/Debian, install the public native prerequisites (no private registry, cluster, credentials or compiler cache is required):
+안정판 Rust와 rustup을 준비합니다. Ubuntu 24.04 기준:
 
 ```sh
 sudo apt-get update
-sudo apt-get install --yes build-essential pkg-config libpq-dev python3
+sudo apt-get install -y build-essential pkg-config libpq-dev python3 pandoc
 rustup target add wasm32-unknown-unknown
 cargo install cargo-deny --version 0.20.2 --locked
 cargo fetch --locked
 ```
 
-`cargo fetch` primes a fresh clone for the optional `--offline` commands in the README. `quick` fetches current RustSec metadata and therefore needs public network access. Then run:
+ARM64에서는 먼저 `export FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 실행합니다. 기본값은 `x86_64-unknown-linux-gnu`입니다.
 
 ```sh
+python3 scripts/check_docs.py
 python3 scripts/test-contribution-checks.py
 python3 scripts/check-contribution.py quick
 ```
 
-On an ARM64 Linux workstation, first run `export FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`. The default is `x86_64-unknown-linux-gnu`. Build checks and executable tests use that native server target; the WASM check and all three dependency-policy graphs run on either architecture. Merely installing a Rust cross target does not supply a cross C compiler or libpq sysroot. Executable checks on the other architecture require a suitable local/native environment; dependency-policy resolution alone does not prove that its binary was built or tested.
+`quick`은 WASM(`web`)과 현재 Linux 아키텍처(`server`)를 검사하고 서버 단위 테스트와 연합 라이브러리 테스트를 실행합니다. RustSec 데이터를 갱신한 뒤 WASM과 Linux 두 아키텍처의 의존성을 검사합니다. 다른 아키텍처의 바이너리까지 실행하는 것은 아닙니다. 아래 권고가 남아 있으면 종료 코드는 0이 아닙니다.
 
-The quick gate runs locked WASM and native server checks, the non-ignored native Linux server test suite, a fresh RustSec database fetch, and an offline locked `cargo deny check all` for each of the three graphs. It checks all policy graphs even when one fails, then returns nonzero if any failed. Build/test failures stop the quick gate immediately. The entrypoint parses Cargo's test summaries and fails if no Rust test actually ran. Repository-wide `cargo fmt --all -- --check` is a separate formatting gate; the shared entrypoint keeps build and policy results separate from formatting results.
+## 격리 PostgreSQL
 
-## Isolated PostgreSQL gate
-
-Database tests require a disposable PostgreSQL database named exactly `fedkr_test`, reachable at the existing fixture contract's literal loopback address and port `127.0.0.1:16439`. The checker rejects remote hosts, IPv6 loopback, another database name, another port, and Unix-socket query overrides. Never point this variable at development, staging, or production data. With Docker installed, create a disposable instance without a persistent volume:
+폐기 가능한 별도 환경에서만 실행하세요. [CI 설정](../.github/workflows/ci.yml)의 서버 작업은 PostgreSQL 16으로 빈 클러스터를 만들고 종료합니다. 테스트는 `127.0.0.1:16439/fedkr_test`만 허용합니다. 이관 검사는 DB 서버가 보는 주소도 확인하므로 Docker 포트 전달로 대신하지 마세요. 포트가 사용 중이면 기존 서비스를 건드리지 말고 격리 환경을 바꾸세요.
 
 ```sh
-docker run --detach --rm --name fedkr-contribution-test \
-  --publish 127.0.0.1:16439:5432 \
-  --env POSTGRES_DB=fedkr_test --env POSTGRES_USER=fedkr_test \
-  --env POSTGRES_PASSWORD=fedkr_test \
-  postgres:16@sha256:a3b7f434b2dc57ce85a67e171163eb8ab1a1ebcb39d27484661f26b1dfbe30d6
-docker exec fedkr-contribution-test pg_isready -U fedkr_test -d fedkr_test
-```
-
-Wait for `pg_isready` to report accepting connections before testing. If port 16439 is occupied, do not reuse or stop an unrelated database: use a separate disposable VM/container network where that port is private, or report the blocked gate.
-
-```sh
-export FEDKR_TEST_DATABASE_URL='postgresql://fedkr_test:fedkr_test@127.0.0.1:16439/fedkr_test'
+# CI와 같은 임시 클러스터와 로컬 테스트 사용자로만 실행합니다.
+export FEDKR_TEST_DATABASE_URL=postgresql://fedkr_test@127.0.0.1:16439/fedkr_test
 python3 scripts/check-contribution.py database
 ```
 
-This mode runs the server tests with `--include-ignored --test-threads=1`. The credential above is synthetic and only for this disposable instance. After the test, remove only that instance with `docker stop fedkr-contribution-test`. Run the database mode separately even when the quick gate reports an advisory failure, so dependency findings do not hide database results. No production data or credentials are used.
+테스트용 DB를 생성할 수 있는 권한이 필요합니다. 서버 테스트를 직렬로 실행하며, 별도 격리 환경이 필요한 Akkoma 전송과 S3 객체 왕복은 제외합니다. `quick`에서 권고가 발견돼도 DB 검사는 따로 실행할 수 있습니다.
 
-## `cargo deny` policy
+## `cargo deny` 규칙
 
-`deny.toml` applies these rules:
+- [deny.toml](../deny.toml)은 취약점, 관리 중단, 안전성 문제와 철회된 패키지를 검사합니다. 권고 DB는 최대 14일 전까지 허용합니다.
+- 라이선스는 명시한 목록만 허용합니다. 이 목록은 앱 라이선스와 별개입니다. 중복 버전은 경고하고 와일드카드 버전, OpenSSL과 native-tls 도입은 거부합니다.
+- crates.io 외에는 [Dioxus 구성 요소](https://github.com/DioxusLabs/components)의 고정 리비전 `bf007c15d0cf4d04d3181cc46cf12325aa773955`을 사용합니다.
 
-- Fetch and evaluate RustSec advisories, reject yanked packages, and reject unmaintained or unsound advisories. The advisory database may be at most 14 days old. There are no blanket advisory ignores.
-- Allow only the permissive SPDX licenses already accepted by the third-party notice policy, plus `Apache-2.0 WITH LLVM-exception` used by the supported graph. GPL, AGPL, and MPL are not blanket exceptions. This dependency allowlist does not license the application itself.
-- Warn on duplicate transitive versions instead of forcing risky wholesale upgrades. Reject wildcard requirements in workspace manifests and ban OpenSSL/native-tls additions in favor of the existing rustls stack.
-- Deny unknown registries and Git repositories. crates.io and `https://github.com/DioxusLabs/components` are the only allowed sources. Both `Cargo.toml` and `Cargo.lock` pin the latter to revision `bf007c15d0cf4d04d3181cc46cf12325aa773955`. The manifest pin makes the previously locked revision explicit; it changes the lock source IDs for `dioxus-primitives` and `dioxus-attributes`, not their source commit or package versions.
+## 미해결 권고
 
-The Dioxus 0.7.10 update keeps `dioxus-server` on 0.7.10. The `cookie` pin moves to 0.18.4; the lockfile also updates `rustix`, `serde_json`, `url`, and previously yanked dependencies. With this lockfile the WebAssembly graph passes. Both Linux server graphs still fail the advisory check:
+Linux 서버의 알려진 항목입니다. 검사 통과를 위해 예외 목록에 넣지 않습니다.
 
-- RUSTSEC-2026-0543 marks `chrono` as unmaintained, including 0.4.46. A patch-level upgrade cannot resolve a crate-wide maintenance advisory.
-- RUSTSEC-2023-0071 affects `rsa` 0.9.10. The application signs federation requests; changing the signing implementation requires separate review and interoperability checks.
-- RUSTSEC-2026-0253 affects transitive `lru` 0.16.4. The fix is in 0.18.2, outside `dioxus-server` 0.7.10's compatible requirement. Resolving it requires an upstream Dioxus update or a reviewed backport, not an unconstrained lockfile change.
+- `RUSTSEC-2026-0543` — `chrono 0.4.46` 관리 중단. 패치 버전만 바꿔서는 해결되지 않습니다.
+- `RUSTSEC-2023-0071` — `rsa 0.9.10`. 연합 요청 서명 방식을 교체하려면 호환성 검증이 필요합니다.
+- `RUSTSEC-2026-0253` — `lru 0.16.4`. 수정판 `0.18.2`는 `dioxus-server 0.7.10`의 허용 범위를 벗어납니다.
 
-Do not add an advisory ignore merely to make a check pass. Record the risk and any explicit, release-specific operator acceptance without calling the security gate a PASS; do not turn it into a standing waiver. Resolving a finding requires an assessed mitigation or dependency/architecture update and verification of every supported graph.
-
-## Local verification and deployment
-
-GitHub is the public source and Issues/PR entry point, not a build service. Do not add Actions workflows, hosted or self-hosted GitHub CI runners, or deployment credentials. Contributors provide local commands and actual results; the maintainer performs the local verification, build, image publication, and deployment directly.
-
-Retain the source revision, tested artifact hashes, local verification results, image digest, and rollout read-back as release evidence. The local check scripts and pinned disposable PostgreSQL image remain available without GitHub Actions.
+릴리스별 판단은 해당 버전에만 적용합니다. 해결 여부는 지원하는 세 구성에서 다시 확인합니다.

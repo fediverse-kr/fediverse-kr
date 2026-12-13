@@ -12,7 +12,7 @@ async (page) => {
         await page.waitForFunction(() => document.querySelector('.portal-root')?.dataset.ready === 'true');
     };
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
-    const navLabels = ['연합우주 이해하기', '소프트웨어', '서버 찾기', '사람 찾기', '운영', '개발', '내 계정'];
+    const navLabels = ['연합우주 이해하기', '소프트웨어', '서버 찾기', '커뮤니티', '서버 운영', '개발', '내 계정'];
     const req = page.context().request;
     check('unconfigured preview has explicit data source', (await (await req.get(base+'/api/public/catalog')).json()).preview === true);
     const previewComments=await req.get(base+'/api/public/comments?domain=light.example&page=0');
@@ -51,10 +51,10 @@ async (page) => {
             if(path==='/servers/light.example') check(`${width} example comments are visible without an error`,await page.locator('.community-thread').count()===1 && await page.locator('.community-section [role="alert"]').count()===0);
         }
         await open('/platforms');
-        await page.getByRole('link',{name:'▧ 사진',exact:true}).click();
-        await page.getByRole('status').filter({hasText:'소프트웨어 1개'}).waitFor();
-        check(`${width} kind filter`, await page.locator('.software-card').count()===1);
-        await page.locator('a[href="/software/pixelfed"]').click();
+        await page.getByRole('link',{name:'사진 · 영상',exact:true}).click();
+        await page.getByRole('status').filter({hasText:'소프트웨어 2개'}).waitFor();
+        check(`${width} kind filter`, (await page.locator('.software-directory-item').evaluateAll(cards=>cards.map(card=>card.getAttribute('href')).sort().join(',')))==='/software/peertube,/software/pixelfed');
+        await page.locator('.software-directory-item[href="/software/pixelfed"]').click();
         await page.getByRole('link',{name:'이 소프트웨어의 서버 찾기'}).click();
         await page.waitForURL('**/software/pixelfed/servers');
         await page.getByRole('heading',{name:'빛 모으는 곳',exact:true}).waitFor();

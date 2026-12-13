@@ -9,7 +9,8 @@
 
 - SQLx와 관련 crate를 전부 제거했다. Diesel 2.3.13 / diesel-async 0.9.2 / diesel_migrations 2.3.2를 사용한다.
 - `backend/auth.rs`, `flow.rs`는 회원·자격증명·세션·공개 인증글 모델을 다룬다. Diesel schema/Queryable/SQL/연결 풀은 `backend/db/` 안에만 둔다. HTTP에는 `Database`의 도메인 API만 전달된다.
-- 일반 CRUD에 Diesel의 타입 검사되는 DSL을 사용한다. PG 고유 작업 선점·advisory lock·대량 정리·윈도 집계·migration 이력 인계와 JSONB projection/조건부 소유권 갱신은 저장소 안의 고정 SQL도 사용한다. 사용자 입력은 bind하며 SQL 문자열에 연결하지 않는다. ORM/SQL은 도메인·HTTP 모듈 밖의 DB adapter에만 둔다.
+- CRUD·조인·집계·upsert·조건부 소유권 갱신과 작업 선점(`FOR UPDATE SKIP LOCKED`)에는 Diesel 스키마와 타입 검사되는 쿼리 DSL을 우선 사용한다. PostgreSQL 함수는 `declare_sql_function`으로 인자와 반환 타입을 선언한다.
+- 테이블 잠금과 트랜잭션 설정, 마이그레이션 이력 인계와 레거시 스키마 검사, 여러 변경을 한 문장으로 묶는 CTE, 행 전체의 JSONB 스냅샷, `LATERAL`·`unnest`가 필요한 조회 등에는 SQL을 남긴다. 사용자 입력은 바인딩하고, 식별자와 정렬식은 코드에서 허용한 값만 사용한다. ORM과 SQL은 DB 어댑터에만 둔다.
 - 비밀번호는 **Argon2id만** 사용한다. bcrypt 의존성·인증·fallback·해시 변환은 없다. 원래 Argon2id PHC 해시와 UUID/세션/연결 계정/서명키는 보존한다.
 - HTTP와 수집·정리 서비스는 **`fediversekr2` 한 바이너리, 한 프로세스**다. 추가 컨테이너, worker executable, init-container, NATS, RabbitMQ가 없다. PG는 기존 애플리케이션 DB를 사용한다.
 
@@ -39,11 +40,11 @@ loopback도 TLS 필수이며 인증서/호스트 검증을 끌 수 없다. 파�
 
 기존 MIT Phoenix 소스의 실제 worker/NodeInfo 구현을 기준으로 포팅했다.
 
-- 30분: `is_closed=false`인 등록 사이트를 현재 주기에 한 번 예약. `is_hidden`은 목록 숨김이므로 기존처럼 수집한다. 종료 중 빠진 과거 주기를 무한히 재생하지 않는다.
+- 정상 또는 최초 확인은 30분 주기, 접속 불가 시 마지막 확인에서 5분이 지난 뒤 다시 확인한다. `is_closed=false`인 등록 사이트만 현재 주기에 한 번 예약한다. `is_hidden`은 목록 숨김이므로 기존처럼 수집한다. 종료 중 빠진 과거 주기를 무한히 재생하지 않는다.
 - 운영자의 명시적 수동 요청은 서버당 1시간 간격으로 같은 큐에 예약한다. 이 요청만 종료 서버의 단발 조회와 기존 파비콘 갱신을 허용하며, 종료 상태나 자동 수집 대상을 바꾸지 않는다. [권한/상태 의미](site-ownership.md).
 - 최대 5개 동시 수집. 건강 상태 GET, NodeInfo 2.0/2.1, 파비콘 발견·다운로드를 수행한다.
 - PG에 영속 작업 저장, `SKIP LOCKED` 선점, 120초 임대, 토큰 fencing, 같은 사이트 동시 실행 금지. 프로세스 실패로 만료된 작업은 최대 3회 시도 후 dead로 남긴다.
-- 원격 HTTP 실패는 정상 수집 결과로 기록하고 다음 30분 주기에 다시 관측한다. 워커 장애와 원격 사이트 장애를 같은 재시도로 취급하지 않는다.
+- 접속 불가와 복구 전환만 `@ping`에서 공개한다. `@notice`는 fediverse.kr 운영 공지 전용이며 본체 자동 발송에 사용하지 않는다. 복구하면 30분 주기로 돌아간다. 워커 장애와 원격 사이트 장애를 같은 재시도로 취급하지 않는다.
 - HTTP 요청당 10초, 전체 수집 60초, 본문 256 KiB/아이콘 512 KiB. 공개 HTTPS와 확인한 DNS 주소를 연결에 고정하며, redirect는 최대 3번이고 매번 같은 안전 검사를 한다. AP 인증 GET의 redirect 금지 정책은 완화하지 않았다.
 - 결과·최신 관측값·이력·작업 완료를 한 트랜잭션에 저장한다. 중복 완료/만료된 임대의 결과/자동 수집 도중 닫힌 사이트의 결과를 거부한다. 수동 요청은 DB에 저장된 플래그로만 종료 검사를 예외 처리한다.
 - 6시간(00/06/12/18시 15분 UTC 기준 slot): 최근 7일 alive 응답 최소 20개, 양끝 10%를 반올림해 제거한 평균. 유효 표본이 사라지면 이전 평균도 지운다.

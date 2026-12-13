@@ -42,16 +42,27 @@ impl Database {
         })
     }
     pub async fn public_site_icon(&self, domain: &str) -> Result<Option<Icon>, StoreError> {
-        #[derive(QueryableByName)]
+        use super::super::schema::directory_icons as icons;
+        #[diesel::declare_sql_function]
+        extern "SQL" {
+            fn octet_length(value: diesel::sql_types::Binary) -> Integer;
+        }
+        #[derive(Queryable)]
         struct Row {
-            #[diesel(sql_type=Text)]
             mime: String,
-            #[diesel(sql_type=diesel::sql_types::Binary)]
             bytes: Vec<u8>,
         }
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        let row=diesel::sql_query("SELECT i.mime,i.bytes FROM directory_icons i JOIN directory_sites s ON s.id=i.site_id WHERE s.domain=$1 AND NOT s.is_hidden AND NOT s.is_force_hidden AND octet_length(i.bytes)<=524288")
-            .bind::<Text,_>(domain).get_result::<Row>(&mut conn).await.optional()?;
+        let row = icons::table
+            .inner_join(sites::table)
+            .filter(sites::domain.eq(domain))
+            .filter(sites::is_hidden.eq(false))
+            .filter(sites::is_force_hidden.eq(false))
+            .filter(octet_length(icons::bytes).le(524288))
+            .select((icons::mime, icons::bytes))
+            .first::<Row>(&mut conn)
+            .await
+            .optional()?;
         Ok(row.and_then(|r| {
             let mime = crate::backend::media::image_mime(&r.bytes)?;
             (mime == r.mime).then_some(Icon {

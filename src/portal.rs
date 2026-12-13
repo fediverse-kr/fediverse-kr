@@ -35,8 +35,11 @@ pub fn Shell() -> Element {
     let community_active = matches!(route, Route::Community {});
     let operate_active = matches!(
         route,
-        Route::Operate {} | Route::SelfHosting {} | Route::HostingList {}
-            | Route::HostingDetail { .. } | Route::HostingHistory { .. }
+        Route::Operate {}
+            | Route::SelfHosting {}
+            | Route::HostingList {}
+            | Route::HostingDetail { .. }
+            | Route::HostingHistory { .. }
     );
     let develop_active = matches!(route, Route::Develop {});
     let account_active = matches!(route, Route::Login {} | Route::Account {});
@@ -228,7 +231,7 @@ pub fn Home() -> Element {
             section { class: "landing-hero wrap",
                 div { class: "landing-copy",
                     RandomHeadline {}
-                    p { "fediverse.kr에서 " span { "연합우주를 알아보세요." } }
+                    p { "연합우주(페디버스)에서는 내 친구가 다른 사이트에 가입했어도 소통할 수 있어요." }
                     div { class: "landing-actions",
                         Link { class: "primary-button landing-learn-link", to: Route::Start {}, aria_label: "연합우주 알아보기", "연합우주 알아보기" }
                         Link { class: "landing-join-link", to: "/servers", "가입할 곳을 찾고 있나요? →" }

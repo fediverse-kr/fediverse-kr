@@ -1,16 +1,25 @@
 //! Owner writes: member -> session -> site -> detail -> challenge lock order.
 //! Remote verification never holds a transaction open; all authority is rechecked.
-use super::{members::authorize_action, schema::directory_sites as sites, Database};
+use super::{
+    members::authorize_action,
+    schema::{
+        directory_jobs as jobs, directory_owner_challenges as owners,
+        directory_site_details as details, directory_site_edits as edits, directory_sites as sites,
+    },
+    text_or, Database,
+};
 use crate::{
     backend::{
         auth::AuthenticatedSession,
         site_management::{Error, ValidatedEdit, VerifiedDns},
     },
-    directory::management::{OwnedPage, OwnedSite, SiteEdit},
+    directory::management::{OwnedPage, OwnedSite, RefreshState, RefreshStatus, SiteEdit},
 };
 use diesel::{
+    dsl::{array_to_string, now},
+    pg::expression::extensions::IntervalDsl,
     prelude::*,
-    sql_types::{BigInt, Binary, Bool, Nullable, Text, Uuid as SqlUuid},
+    sql_types::{BigInt, Bool, Nullable, Text, Timestamptz, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -33,25 +42,67 @@ struct OwnerRow {
     owner_method: Option<String>,
     #[diesel(sql_type=BigInt)]
     revision: i64,
-    #[diesel(sql_type=Text)]
-    domain: String,
     #[diesel(sql_type=Bool)]
     force_hidden: bool,
     #[diesel(sql_type=Bool)]
     closed: bool,
-    #[diesel(sql_type=Text)]
-    edit: String,
-    #[diesel(sql_type=Text)]
-    snapshot: String,
-    #[diesel(sql_type=Nullable<Text>)]
-    refresh: Option<String>,
+    #[diesel(sql_type=Bool)]
+    hidden: bool,
+    #[diesel(sql_type=Nullable<Bool>)]
+    invite_only: Option<bool>,
+    #[diesel(sql_type=diesel::sql_types::Jsonb)]
+    snapshot: serde_json::Value,
 }
-const SELECT: &str="SELECT s.id AS site_id,s.domain,d.owner_id,d.owner_method,d.revision,s.is_force_hidden AS force_hidden,s.is_closed AS closed,
-    jsonb_build_object('name',coalesce(s.name,''),'description',coalesce(s.description,''),'rules',coalesce(d.rules,''),'language',coalesce(d.language,''),'tags',coalesce(array_to_string(d.tags,', '),''),'owner_comment',coalesce(d.owner_comment,''),'invite_only',d.invite_only,'approval_required',d.approval_required,'hidden',s.is_hidden)::text AS edit,
-    jsonb_build_object('site',to_jsonb(s),'details',to_jsonb(d))::text AS snapshot,
-    (SELECT jsonb_build_object('state',CASE WHEN j.state='complete' AND j.last_error IS NOT NULL THEN 'failed' WHEN j.state='dead' THEN 'failed' ELSE j.state END,'requested_at',d.refresh_requested_at)::text FROM directory_jobs j WHERE j.id=d.refresh_job_id) AS refresh
+// Only writes need PostgreSQL's whole-row snapshot and FOR UPDATE OF d.
+// Keep the audit complete even when columns are added outside the edit form.
+const SELECT: &str = "SELECT s.id AS site_id,d.owner_id,d.owner_method,d.revision,
+    s.is_force_hidden AS force_hidden,s.is_closed AS closed,s.is_hidden AS hidden,d.invite_only,
+    jsonb_build_object('site',to_jsonb(s),'details',to_jsonb(d)) AS snapshot
     FROM directory_sites s JOIN directory_site_details d ON d.site_id=s.id";
-impl OwnerRow {
+
+#[derive(Queryable)]
+struct RefreshRow {
+    state: Option<String>,
+    failed: bool,
+    requested_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+impl RefreshRow {
+    fn status(self) -> Result<Option<RefreshStatus>, Error> {
+        let state = match self.state.as_deref() {
+            None => return Ok(None),
+            Some("pending") => RefreshState::Pending,
+            Some("running") => RefreshState::Running,
+            Some("complete") if !self.failed => RefreshState::Complete,
+            Some("dead" | "complete" | "failed") => RefreshState::Failed,
+            _ => return Err(Error::Unavailable),
+        };
+        let requested_at = self.requested_at.ok_or(Error::Unavailable)?.to_rfc3339();
+        Ok(Some(RefreshStatus {
+            state,
+            requested_at,
+        }))
+    }
+}
+
+#[derive(Queryable)]
+struct OwnedRow {
+    domain: String,
+    revision: i64,
+    owner_method: Option<String>,
+    force_hidden: bool,
+    closed: bool,
+    name: String,
+    description: String,
+    rules: String,
+    language: String,
+    tags: String,
+    owner_comment: String,
+    invite_only: Option<bool>,
+    approval_required: Option<bool>,
+    hidden: bool,
+    refresh: RefreshRow,
+}
+impl OwnedRow {
     fn dto(self) -> Result<OwnedSite, Error> {
         Ok(OwnedSite {
             domain: self.domain,
@@ -59,19 +110,52 @@ impl OwnerRow {
             owner_method: self.owner_method,
             force_hidden: self.force_hidden,
             closed: self.closed,
-            edit: serde_json::from_str::<SiteEdit>(&self.edit).map_err(|_| Error::Unavailable)?,
-            refresh: self
-                .refresh
-                .map(|s| serde_json::from_str(&s))
-                .transpose()
-                .map_err(|_| Error::Unavailable)?,
+            edit: SiteEdit {
+                name: self.name,
+                description: self.description,
+                rules: self.rules,
+                language: self.language,
+                tags: self.tags,
+                owner_comment: self.owner_comment,
+                invite_only: self.invite_only,
+                approval_required: self.approval_required,
+                hidden: self.hidden,
+            },
+            refresh: self.refresh.status()?,
         })
     }
 }
-#[derive(QueryableByName)]
-struct DomainRow {
-    #[diesel(sql_type=Text)]
-    domain: String,
+
+async fn set_owner(
+    conn: &mut AsyncPgConnection,
+    site_id: Uuid,
+    owner: Option<(Uuid, &str)>,
+) -> Result<(), Error> {
+    let (id, method) = owner.unzip();
+    diesel::update(details::table.find(site_id))
+        .set((
+            details::owner_id.eq(id),
+            details::owner_method.eq(method),
+            details::revision.eq(details::revision + 1),
+            details::updated_at.eq(now),
+        ))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+async fn clear_proof(
+    conn: &mut AsyncPgConnection,
+    member: Uuid,
+    domain: &str,
+) -> Result<(), Error> {
+    diesel::delete(
+        owners::table
+            .filter(owners::member_id.eq(member))
+            .filter(owners::domain.eq(domain)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn pending(
@@ -80,9 +164,18 @@ async fn pending(
     id: Uuid,
     hash: &[u8],
 ) -> Result<String, Error> {
-    Ok(diesel::sql_query("SELECT domain FROM directory_owner_challenges WHERE id=$1 AND member_id=$2 AND session_id=$3 AND code_hash=$4 AND expires_at>now() FOR UPDATE")
-        .bind::<SqlUuid,_>(id).bind::<SqlUuid,_>(session.member.id).bind::<SqlUuid,_>(session.id).bind::<Binary,_>(hash)
-        .get_result::<DomainRow>(conn).await.optional()?.ok_or(Error::InvalidChallenge)?.domain)
+    owners::table
+        .find(id)
+        .filter(owners::member_id.eq(session.member.id))
+        .filter(owners::session_id.eq(session.id))
+        .filter(owners::code_hash.eq(hash))
+        .filter(owners::expires_at.gt(now))
+        .select(owners::domain)
+        .for_update()
+        .first(conn)
+        .await
+        .optional()?
+        .ok_or(Error::InvalidChallenge)
 }
 async fn locked_site(conn: &mut AsyncPgConnection, domain: &str) -> Result<OwnerRow, Error> {
     let id = sites::table
@@ -93,12 +186,11 @@ async fn locked_site(conn: &mut AsyncPgConnection, domain: &str) -> Result<Owner
         .await
         .optional()?
         .ok_or(Error::NotOwned)?;
-    diesel::sql_query(
-        "INSERT INTO directory_site_details(site_id) VALUES($1) ON CONFLICT DO NOTHING",
-    )
-    .bind::<SqlUuid, _>(id)
-    .execute(conn)
-    .await?;
+    diesel::insert_into(details::table)
+        .values(details::site_id.eq(id))
+        .on_conflict_do_nothing()
+        .execute(conn)
+        .await?;
     Ok(
         diesel::sql_query(format!("{SELECT} WHERE s.id=$1 FOR UPDATE OF d"))
             .bind::<SqlUuid, _>(id)
@@ -112,9 +204,17 @@ async fn audit(
     actor: Uuid,
     action: &str,
 ) -> Result<(), Error> {
-    diesel::sql_query("INSERT INTO directory_site_edits(id,site_id,actor_id,action,revision,previous) VALUES($1,$2,$3,$4,$5,$6::jsonb)")
-        .bind::<SqlUuid,_>(Uuid::new_v4()).bind::<SqlUuid,_>(row.site_id).bind::<SqlUuid,_>(actor).bind::<Text,_>(action).bind::<BigInt,_>(row.revision)
-        .bind::<Text,_>(&row.snapshot).execute(conn).await?;
+    diesel::insert_into(edits::table)
+        .values((
+            edits::id.eq(Uuid::new_v4()),
+            edits::site_id.eq(row.site_id),
+            edits::actor_id.eq(actor),
+            edits::action.eq(action),
+            edits::revision.eq(row.revision),
+            edits::previous.eq(&row.snapshot),
+        ))
+        .execute(conn)
+        .await?;
     Ok(())
 }
 impl Database {
@@ -127,15 +227,21 @@ impl Database {
         (&mut *conn)
             .transaction(async move |conn| {
                 authorize_action(conn, session, false).await?;
-                let row =
-                    diesel::sql_query(format!("{SELECT} WHERE s.domain=$1 AND d.owner_id=$2"))
-                        .bind::<Text, _>(domain)
-                        .bind::<SqlUuid, _>(session.member.id)
-                        .get_result::<OwnerRow>(conn)
-                        .await
-                        .optional()?
-                        .ok_or(Error::NotOwned)?;
-                Ok(row.dto()?.refresh)
+                sites::table
+                    .inner_join(details::table.on(details::site_id.eq(sites::id)))
+                    .left_join(jobs::table.on(jobs::id.nullable().eq(details::refresh_job_id)))
+                    .filter(sites::domain.eq(domain))
+                    .filter(details::owner_id.eq(session.member.id))
+                    .select((
+                        jobs::state.nullable(),
+                        jobs::last_error.nullable().is_not_null(),
+                        details::refresh_requested_at,
+                    ))
+                    .first::<RefreshRow>(conn)
+                    .await
+                    .optional()?
+                    .ok_or(Error::NotOwned)?
+                    .status()
             })
             .await
     }
@@ -168,19 +274,42 @@ impl Database {
         (&mut *conn)
             .transaction(async move |conn| {
                 authorize_action(conn, session, false).await?;
-                let rows = diesel::sql_query(format!(
-                    "{SELECT} WHERE d.owner_id=$1 ORDER BY s.domain LIMIT 25 OFFSET $2"
-                ))
-                .bind::<SqlUuid, _>(session.member.id)
-                .bind::<BigInt, _>(i64::from(page) * 24)
-                .load::<OwnerRow>(conn)
-                .await?;
+                let rows = sites::table
+                    .inner_join(details::table.on(details::site_id.eq(sites::id)))
+                    .left_join(jobs::table.on(jobs::id.nullable().eq(details::refresh_job_id)))
+                    .filter(details::owner_id.eq(session.member.id))
+                    .select((
+                        sites::domain,
+                        details::revision,
+                        details::owner_method,
+                        sites::is_force_hidden,
+                        sites::is_closed,
+                        text_or(sites::name, ""),
+                        text_or(sites::description, ""),
+                        text_or(details::rules, ""),
+                        text_or(details::language, ""),
+                        text_or(array_to_string(details::tags, ", ").nullable(), ""),
+                        text_or(details::owner_comment, ""),
+                        details::invite_only,
+                        details::approval_required,
+                        sites::is_hidden,
+                        (
+                            jobs::state.nullable(),
+                            jobs::last_error.nullable().is_not_null(),
+                            details::refresh_requested_at,
+                        ),
+                    ))
+                    .order(sites::domain)
+                    .limit(25)
+                    .offset(i64::from(page) * 24)
+                    .load::<OwnedRow>(conn)
+                    .await?;
                 let has_next = rows.len() > 24;
                 Ok(OwnedPage {
                     sites: rows
                         .into_iter()
                         .take(24)
-                        .map(OwnerRow::dto)
+                        .map(OwnedRow::dto)
                         .collect::<Result<_, _>>()?,
                     has_next,
                     page,
@@ -196,14 +325,24 @@ impl Database {
         hash: &[u8],
     ) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            authorize_action(conn,session,true).await?;
-            // No unproved lookup that reveals whether this domain is hidden.
-            diesel::sql_query("DELETE FROM directory_owner_challenges WHERE member_id=$1 AND domain=$2").bind::<SqlUuid,_>(session.member.id).bind::<Text,_>(domain).execute(conn).await?;
-            diesel::sql_query("INSERT INTO directory_owner_challenges(id,member_id,session_id,domain,code_hash) VALUES($1,$2,$3,$4,$5)")
-                .bind::<SqlUuid,_>(id).bind::<SqlUuid,_>(session.member.id).bind::<SqlUuid,_>(session.id).bind::<Text,_>(domain).bind::<Binary,_>(hash).execute(conn).await?;
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize_action(conn, session, true).await?;
+                // No unproved lookup that reveals whether this domain is hidden.
+                clear_proof(conn, session.member.id, domain).await?;
+                diesel::insert_into(owners::table)
+                    .values((
+                        owners::id.eq(id),
+                        owners::member_id.eq(session.member.id),
+                        owners::session_id.eq(session.id),
+                        owners::domain.eq(domain),
+                        owners::code_hash.eq(hash),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await
     }
     pub(crate) async fn pending_owner_challenge(
         &self,
@@ -225,18 +364,23 @@ impl Database {
         proof: &VerifiedDns,
     ) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            authorize_action(conn,session,true).await?;
-            let row=locked_site(conn,proof.domain()).await?;
-            if pending(conn,session,proof.id(),proof.hash()).await?!=proof.domain() { return Err(Error::InvalidChallenge); }
-            audit(conn,&row,session.member.id,"dns_claim").await?;
-            // Phoenix priority: DNS control can replace an API or previous DNS owner.
-            diesel::sql_query("UPDATE directory_site_details SET owner_id=$2,owner_method='dns',revision=revision+1,updated_at=now() WHERE site_id=$1")
-                .bind::<SqlUuid,_>(row.site_id).bind::<SqlUuid,_>(session.member.id).execute(conn).await?;
-            // Older in-flight proofs cannot immediately retake ownership.
-            diesel::sql_query("DELETE FROM directory_owner_challenges WHERE domain=$1").bind::<Text,_>(proof.domain()).execute(conn).await?;
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize_action(conn, session, true).await?;
+                let row = locked_site(conn, proof.domain()).await?;
+                if pending(conn, session, proof.id(), proof.hash()).await? != proof.domain() {
+                    return Err(Error::InvalidChallenge);
+                }
+                audit(conn, &row, session.member.id, "dns_claim").await?;
+                // Phoenix priority: DNS control can replace an API or previous DNS owner.
+                set_owner(conn, row.site_id, Some((session.member.id, "dns"))).await?;
+                // Older in-flight proofs cannot immediately retake ownership.
+                diesel::delete(owners::table.filter(owners::domain.eq(proof.domain())))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await
     }
     pub async fn edit_owned_site(
         &self,
@@ -246,21 +390,47 @@ impl Database {
         value: &ValidatedEdit,
     ) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            authorize_action(conn,session,true).await?;
-            let row=locked_site(conn,domain).await?;
-            if row.owner_id!=Some(session.member.id) {return Err(Error::NotOwned);}
-            if row.revision!=revision {return Err(Error::Conflict);}
-            audit(conn,&row,session.member.id,"edit").await?;
-            let e=&value.edit;
-            // Owner controls only their hiding flag. Moderation/closure/observations
-            // are not writable DTO fields, including when the site is force-hidden.
-            diesel::update(sites::table.find(row.site_id)).set((sites::name.eq((!e.name.is_empty()).then_some(&e.name)),sites::description.eq((!e.description.is_empty()).then_some(&e.description)),sites::is_hidden.eq(e.hidden),sites::updated_at.eq(diesel::dsl::now))).execute(conn).await?;
-            diesel::sql_query("UPDATE directory_site_details SET rules=nullif($2,''),language=nullif($3,''),tags=$4,owner_comment=nullif($5,''),invite_only=$6,approval_required=$7,revision=revision+1,updated_at=now() WHERE site_id=$1")
-                .bind::<SqlUuid,_>(row.site_id).bind::<Text,_>(&e.rules).bind::<Text,_>(&e.language).bind::<diesel::sql_types::Array<Text>,_>(&value.tags).bind::<Text,_>(&e.owner_comment)
-                .bind::<Nullable<Bool>,_>(e.invite_only).bind::<Nullable<Bool>,_>(e.approval_required).execute(conn).await?;
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize_action(conn, session, true).await?;
+                let row = locked_site(conn, domain).await?;
+                if row.owner_id != Some(session.member.id) {
+                    return Err(Error::NotOwned);
+                }
+                if row.revision != revision {
+                    return Err(Error::Conflict);
+                }
+                audit(conn, &row, session.member.id, "edit").await?;
+                let e = &value.edit;
+                // Owner controls only their hiding flag. Moderation/closure/observations
+                // are not writable DTO fields, including when the site is force-hidden.
+                diesel::update(sites::table.find(row.site_id))
+                    .set((
+                        sites::name.eq((!e.name.is_empty()).then_some(&e.name)),
+                        sites::description
+                            .eq((!e.description.is_empty()).then_some(&e.description)),
+                        sites::is_hidden.eq(e.hidden),
+                        sites::updated_at.eq(diesel::dsl::now),
+                    ))
+                    .execute(conn)
+                    .await?;
+                diesel::update(details::table.find(row.site_id))
+                    .set((
+                        details::rules.eq((!e.rules.is_empty()).then_some(&e.rules)),
+                        details::language.eq((!e.language.is_empty()).then_some(&e.language)),
+                        details::tags.eq(&value.tags),
+                        details::owner_comment
+                            .eq((!e.owner_comment.is_empty()).then_some(&e.owner_comment)),
+                        details::invite_only.eq(e.invite_only),
+                        details::approval_required.eq(e.approval_required),
+                        details::revision.eq(details::revision + 1),
+                        details::updated_at.eq(now),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await
     }
     pub async fn resign_site(
         &self,
@@ -269,16 +439,22 @@ impl Database {
         revision: i64,
     ) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            authorize_action(conn,session,true).await?;
-            let row=locked_site(conn,domain).await?;
-            if row.owner_id!=Some(session.member.id) {return Err(Error::NotOwned);}
-            if row.revision!=revision {return Err(Error::Conflict);}
-            audit(conn,&row,session.member.id,"resign").await?;
-            diesel::sql_query("UPDATE directory_site_details SET owner_id=NULL,owner_method=NULL,revision=revision+1,updated_at=now() WHERE site_id=$1").bind::<SqlUuid,_>(row.site_id).execute(conn).await?;
-            diesel::sql_query("DELETE FROM directory_owner_challenges WHERE domain=$1 AND member_id=$2").bind::<Text,_>(domain).bind::<SqlUuid,_>(session.member.id).execute(conn).await?;
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize_action(conn, session, true).await?;
+                let row = locked_site(conn, domain).await?;
+                if row.owner_id != Some(session.member.id) {
+                    return Err(Error::NotOwned);
+                }
+                if row.revision != revision {
+                    return Err(Error::Conflict);
+                }
+                audit(conn, &row, session.member.id, "resign").await?;
+                set_owner(conn, row.site_id, None).await?;
+                clear_proof(conn, session.member.id, domain).await?;
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -289,16 +465,31 @@ mod tests;
 /// completion uses job -> site. Owners and administrators share this limit.
 async fn queue_refresh(conn: &mut AsyncPgConnection, site_id: Uuid) -> Result<(), Error> {
     let job_id = Uuid::new_v4();
-    let reserved=diesel::sql_query("UPDATE directory_site_details SET refresh_requested_at=now() WHERE site_id=$1 AND (refresh_requested_at IS NULL OR refresh_requested_at<=now()-interval '1 hour')")
-        .bind::<SqlUuid,_>(site_id).execute(conn).await?;
+    let cutoff = now.into_sql::<Timestamptz>() - 1.hour();
+    let reserved = diesel::update(
+        details::table.find(site_id).filter(
+            details::refresh_requested_at
+                .is_null()
+                .or(details::refresh_requested_at.le(cutoff.nullable())),
+        ),
+    )
+    .set(details::refresh_requested_at.eq(now.into_sql::<Timestamptz>().nullable()))
+    .execute(conn)
+    .await?;
     if reserved != 1 {
         return Err(Error::RefreshTooSoon);
     }
-    diesel::sql_query("INSERT INTO directory_jobs(id,site_id,scheduled_at,owner_requested) VALUES($1,$2,clock_timestamp(),true)")
-        .bind::<SqlUuid,_>(job_id).bind::<SqlUuid,_>(site_id).execute(conn).await?;
-    diesel::sql_query("UPDATE directory_site_details SET refresh_job_id=$2 WHERE site_id=$1")
-        .bind::<SqlUuid, _>(site_id)
-        .bind::<SqlUuid, _>(job_id)
+    diesel::insert_into(jobs::table)
+        .values((
+            jobs::id.eq(job_id),
+            jobs::site_id.eq(site_id),
+            jobs::scheduled_at.eq(super::clock_timestamp()),
+            jobs::owner_requested.eq(true),
+        ))
+        .execute(conn)
+        .await?;
+    diesel::update(details::table.find(site_id))
+        .set(details::refresh_job_id.eq(job_id))
         .execute(conn)
         .await?;
     Ok(())

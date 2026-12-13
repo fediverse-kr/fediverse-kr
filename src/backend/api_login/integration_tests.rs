@@ -113,7 +113,7 @@ impl Network for Fake {
         Ok("fake-token".into())
     }
 }
-async fn state() -> State {
+pub(crate) async fn state() -> State {
     let db = fixtures::database().await;
     db.ensure_signing_key().await.unwrap();
     let config =

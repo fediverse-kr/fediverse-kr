@@ -2,6 +2,7 @@
 //! No second binary/container/broker and no actors pretending to be a durable queue.
 use super::federation::http_signature::RsaHttpSigner;
 use super::{
+    alerts,
     crawler::{self, PublicHttp},
     db::Database,
     directory::Observation,
@@ -41,6 +42,12 @@ impl Services {
             rx.clone(),
             scheduler,
         )];
+        supervisors.push(supervise(
+            "directory-alerts",
+            db.clone(),
+            rx.clone(),
+            alerts::run,
+        ));
         for _ in 0..5 {
             supervisors.push(supervise("directory-fetch", db.clone(), rx.clone(), worker));
         }

@@ -5,7 +5,7 @@ use crate::backend::{
     directory::{CrawlJob, Observation},
 };
 use chrono::Utc;
-use diesel::sql_types::{Bool, Text, Uuid as SqlUuid};
+use diesel::sql_types::{BigInt, Bool, Text, Uuid as SqlUuid};
 
 struct Fixture {
     db: Database,

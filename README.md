@@ -8,20 +8,20 @@ GitHub Issues와 Pull Requests를 환영합니다. 기여 방법·검토 흐름�
 
 ## 개발과 검증
 
-Dioxus crate는 `0.7.9`에 고정되어 있으며 UI 실행·번들 빌드에는 같은 버전의 `dx`를 사용합니다. Cargo 점검에는 `dx`가 필요하지 않습니다. [Linux 도구 준비와 격리 DB 검사](docs/dependency-policy.md)를 먼저 따라 주세요. ARM64 Linux에서는 `FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 설정합니다. 로컬 점검 진입점은 다음입니다.
+Dioxus crate는 `0.7.10`에 고정되어 있으며 UI 실행·번들 빌드에는 같은 버전의 `dx`를 사용합니다. Cargo 점검에는 `dx`가 필요하지 않습니다. [Linux 도구 준비와 격리 DB 검사](docs/dependency-policy.md)를 먼저 따라 주세요. ARM64 Linux에서는 `FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 설정합니다. 로컬 점검 진입점은 다음입니다.
 
 ```sh
 python3 scripts/test-contribution-checks.py
 python3 scripts/check-contribution.py quick
 ```
 
-현재 시스템의 `dx`가 `0.7.9`가 아니라면 그 결과를 프로젝트 검증으로 사용하지 마세요. 예를 들어 다음으로 CLI를 맞출 수 있습니다.
+현재 시스템의 `dx`가 `0.7.10`이 아니라면 그 결과를 프로젝트 검증으로 사용하지 마세요. 예를 들어 다음으로 CLI를 맞출 수 있습니다.
 
 ```sh
-cargo install dioxus-cli --version 0.7.9 --locked
+cargo install dioxus-cli --version 0.7.10 --locked
 ```
 
-`quick`은 WASM·네이티브 Linux 서버 빌드 점검, 서버 단위 테스트, 세 지원 그래프의 `cargo deny`를 실행합니다. 현재 보안 권고 2건 때문에 의존성 게이트는 실패하며, 이를 억제하지 않습니다. 범위와 해소 조건은 [의존성 정책](docs/dependency-policy.md)에 있습니다. 기여자와 유지보수자는 이 검사를 로컬에서 실행하고 실제 결과를 공유합니다.
+`quick`은 WASM·네이티브 Linux 서버 빌드 점검, 서버 단위 테스트, 세 지원 그래프의 `cargo deny`를 실행합니다. 현재 Linux 서버 그래프는 권고 3건 때문에 의존성 검사를 통과하지 못합니다. 검사에서 이 권고를 제외하지 않습니다. 범위와 해소 조건은 [의존성 정책](docs/dependency-policy.md)에 있습니다. 기여자와 유지보수자는 이 검사를 로컬에서 실행하고 실제 결과를 공유합니다.
 
 ### 실행
 
@@ -117,5 +117,3 @@ dx build --web --fullstack true --release --bin fediversekr2 --locked --offline 
 [검토된 이관 사본 활성화](docs/porting/activation.md)는 `--legacy-activate`로 검사하고 `--apply`로 명시적으로 승인합니다. DB 이름/origin과 파일 대조를 확인하며, 원본·트래픽·실행 중인 서비스를 자동 변경하지 않습니다. 일반 기여 검증은 이 명령이나 운영 자료를 필요로 하지 않습니다.
 
 과거 Phoenix 레퍼런스는 별도 읽기 전용 자료이며 일반 빌드·기여의 필수 입력이 아닙니다. 기존 [MIT 고지](docs/licenses/phoenix-reference.MIT.txt)를 보존합니다. GPL/AGPL 소스, SQLx, bcrypt 및 별도 worker/migration 컨테이너는 추가하지 않습니다.
-
-

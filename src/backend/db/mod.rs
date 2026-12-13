@@ -1,9 +1,11 @@
 //! Diesel is an infrastructure detail: callers receive domain models, not rows,
 //! SQL strings, connections, or Diesel expressions.
-mod catalog_editing;
+pub(crate) mod alerts;
 pub(crate) mod api_login;
+mod catalog_editing;
 mod community;
 mod directory;
+pub(crate) mod dm_login;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod hosting;
@@ -24,6 +26,50 @@ pub(crate) use legacy::ensure_runtime_allowed;
 pub(crate) use legacy::import_snapshot;
 mod migrations;
 mod schema;
+
+use diesel::sql_types::{BigInt, Interval, Timestamptz};
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn pg_advisory_xact_lock(key: BigInt);
+    fn pg_try_advisory_xact_lock(key: BigInt) -> diesel::sql_types::Bool;
+    // PostgreSQL SUM(bigint) widens to numeric. int8 rejects out-of-range totals.
+    fn int8(
+        total: diesel::sql_types::Nullable<diesel::sql_types::Numeric>,
+    ) -> diesel::sql_types::Nullable<BigInt>;
+    fn gen_random_uuid() -> diesel::sql_types::Uuid;
+    fn date_bin(stride: Interval, source: Timestamptz, origin: Timestamptz) -> Timestamptz;
+    fn strpos(
+        value: diesel::sql_types::Text,
+        needle: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Integer;
+    #[sql_name = "coalesce"]
+    fn revision_or_zero(value: diesel::sql_types::Nullable<BigInt>, fallback: BigInt) -> BigInt;
+    fn char_length(value: diesel::sql_types::Text) -> diesel::sql_types::Integer;
+    fn octet_length(value: diesel::sql_types::Text) -> diesel::sql_types::Integer;
+    #[sql_name = "coalesce"]
+    fn text_or(
+        value: diesel::sql_types::Nullable<diesel::sql_types::Text>,
+        fallback: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Text;
+    #[sql_name = "text"]
+    fn jsonb_text(value: diesel::sql_types::Jsonb) -> diesel::sql_types::Text;
+    fn lower(value: diesel::sql_types::Text) -> diesel::sql_types::Text;
+    fn clock_timestamp() -> Timestamptz;
+    fn statement_timestamp() -> Timestamptz;
+    #[sql_name = "greatest"]
+    fn greatest_utc(
+        a: diesel::sql_types::Timestamp,
+        b: diesel::sql_types::Timestamp,
+    ) -> diesel::sql_types::Timestamp;
+    #[sql_name = "greatest"]
+    fn greatest_instant(a: Timestamptz, b: Timestamptz) -> Timestamptz;
+    #[sql_name = "left"]
+    fn left_text(
+        value: diesel::sql_types::Text,
+        length: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Text;
+}
 
 use diesel::result::ConnectionError;
 use diesel_async::{
@@ -71,11 +117,24 @@ pub(super) async fn connect(url: &str) -> Result<AsyncPgConnection, ConnectionEr
     Ok(connection)
 }
 
+// PostgreSQL table-level fence shared by mapping publishers, retirement and cutover.
+// Background GC intentionally uses NOWAIT instead.
+async fn lock_stored_files(conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
+    use diesel_async::RunQueryDsl;
+    diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 impl Database {
     pub async fn ping(&self) -> Result<(), StoreError> {
         use diesel_async::RunQueryDsl;
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        diesel::sql_query("SELECT 1").execute(&mut conn).await?;
+        use diesel::expression::IntoSql;
+        diesel::select(1.into_sql::<diesel::sql_types::Integer>())
+            .get_result::<i32>(&mut conn)
+            .await?;
         Ok(())
     }
     pub async fn connect(url: &str) -> Result<Self, StoreError> {

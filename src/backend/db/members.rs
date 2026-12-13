@@ -16,8 +16,10 @@ use crate::backend::{
 };
 use chrono::{DateTime, Duration, Utc};
 use diesel::{
-    dsl::{exists, now},
+    dsl::{case_when, exists, now},
+    pg::expression::extensions::IntervalDsl,
     prelude::*,
+    sql_types::{Integer, Timestamptz},
     upsert::excluded,
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
@@ -216,13 +218,59 @@ async fn persist_session(
 }
 
 async fn database_time(conn: &mut AsyncPgConnection) -> Result<DateTime<Utc>, AuthError> {
-    Ok(
-        diesel::select(diesel::dsl::sql::<diesel::sql_types::Timestamptz>(
-            "CURRENT_TIMESTAMP",
-        ))
+    Ok(diesel::select(now.into_sql::<Timestamptz>())
         .get_result(conn)
-        .await?,
-    )
+        .await?)
+}
+
+async fn cleanup_rates(conn: &mut AsyncPgConnection, limit: i64) -> diesel::QueryResult<usize> {
+    use diesel::sql_types::{Binary, Record, Text};
+    type Key = Record<(Text, Binary)>;
+    let old = diesel::alias!(rates as expired_rates);
+    let keys = old
+        .filter(old.field(rates::resets_at).le(now))
+        .order(old.field(rates::resets_at))
+        .limit(limit)
+        .select(
+            old.fields((rates::scope, rates::key_hash))
+                .into_sql::<Key>(),
+        );
+    let key = (rates::scope, rates::key_hash).into_sql::<Key>();
+    // Compare one record against an array of records. A subquery directly
+    // inside ANY would require two separate output columns in PostgreSQL.
+    diesel::delete(rates::table.filter(key.eq_any(diesel::dsl::array(keys))))
+        .execute(conn)
+        .await
+}
+async fn cleanup_challenges(
+    conn: &mut AsyncPgConnection,
+    limit: i64,
+) -> diesel::QueryResult<usize> {
+    let old = diesel::alias!(challenges as expired_challenges);
+    let ids = old
+        .filter(old.field(challenges::expires_at).le(now))
+        .order(old.field(challenges::expires_at))
+        .limit(limit)
+        .select(old.field(challenges::id));
+    diesel::delete(challenges::table.filter(challenges::id.eq_any(ids)))
+        .execute(conn)
+        .await
+}
+pub(super) async fn cleanup_expired(conn: &mut AsyncPgConnection) -> diesel::QueryResult<usize> {
+    let rates = cleanup_rates(conn, 1000).await?;
+    let challenges = cleanup_challenges(conn, 1000).await?;
+    let sessions = {
+        let old = diesel::alias!(sessions as expired_sessions);
+        let ids = old
+            .filter(old.field(sessions::expires_at).le(now))
+            .order(old.field(sessions::expires_at))
+            .limit(1000)
+            .select(old.field(sessions::id));
+        diesel::delete(sessions::table.filter(sessions::id.eq_any(ids)))
+            .execute(conn)
+            .await?
+    };
+    Ok(rates + challenges + sessions)
 }
 
 impl Database {
@@ -447,16 +495,28 @@ impl Database {
     ) -> Result<(), AuthError> {
         let mut conn = self.pool.get().await.map_err(|_| AuthError::Unavailable)?;
         // Database time and one UPSERT retain atomic rate limits under racing requests.
-        // PostgreSQL-specific expressions stay here, never in domain services.
-        use diesel::dsl::sql;
-        use diesel::sql_types::{Integer, Timestamptz};
-        diesel::sql_query("DELETE FROM member_auth_rate_limits WHERE (scope,key_hash) IN (SELECT scope,key_hash FROM member_auth_rate_limits WHERE resets_at<=now() ORDER BY resets_at LIMIT 128)").execute(&mut conn).await?;
-        let count = diesel::insert_into(rates::table).values((rates::scope.eq(scope), rates::key_hash.eq(hash), rates::attempts.eq(1),
-            rates::resets_at.eq(sql::<Timestamptz>("now() + interval '15 minutes'"))))
-            .on_conflict((rates::scope, rates::key_hash)).do_update().set((
-                rates::attempts.eq(sql::<Integer>("CASE WHEN member_auth_rate_limits.resets_at <= now() THEN 1 ELSE least(member_auth_rate_limits.attempts + 1, 1000000) END")),
-                rates::resets_at.eq(sql::<Timestamptz>("CASE WHEN member_auth_rate_limits.resets_at <= now() THEN now() + interval '15 minutes' ELSE member_auth_rate_limits.resets_at END"))))
-            .returning(rates::attempts).get_result::<i32>(&mut conn).await?;
+        cleanup_rates(&mut conn, 128).await?;
+        let reset = rates::resets_at.le(now);
+        let next = case_when(reset, 1.into_sql::<Integer>())
+            .when(rates::attempts.ge(1_000_000), 1_000_000)
+            .otherwise(rates::attempts + 1);
+        let count = diesel::insert_into(rates::table)
+            .values((
+                rates::scope.eq(scope),
+                rates::key_hash.eq(hash),
+                rates::attempts.eq(1),
+                rates::resets_at.eq(now.into_sql::<Timestamptz>() + 15.minutes()),
+            ))
+            .on_conflict((rates::scope, rates::key_hash))
+            .do_update()
+            .set((
+                rates::attempts.eq(next),
+                rates::resets_at
+                    .eq(case_when(reset, excluded(rates::resets_at)).otherwise(rates::resets_at)),
+            ))
+            .returning(rates::attempts)
+            .get_result::<i32>(&mut conn)
+            .await?;
         if count > limit {
             Err(AuthError::RateLimited)
         } else {
@@ -465,10 +525,7 @@ impl Database {
     }
     pub(crate) async fn cleanup_members(&self) -> Result<u64, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        let r = diesel::sql_query("DELETE FROM member_auth_rate_limits WHERE (scope,key_hash) IN (SELECT scope,key_hash FROM member_auth_rate_limits WHERE resets_at<=now() ORDER BY resets_at LIMIT 1000)").execute(&mut conn).await?;
-        let c = diesel::sql_query("DELETE FROM member_link_challenges WHERE id IN (SELECT id FROM member_link_challenges WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000)").execute(&mut conn).await?;
-        let s = diesel::sql_query("DELETE FROM member_sessions WHERE id IN (SELECT id FROM member_sessions WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000)").execute(&mut conn).await?;
-        Ok((r + c + s) as u64)
+        Ok(cleanup_expired(&mut conn).await? as u64)
     }
     pub(crate) async fn challenge(&self, id: Uuid) -> Result<Option<ProofChallenge>, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
@@ -489,7 +546,7 @@ impl Database {
         session: Option<&AuthenticatedSession>,
     ) -> Result<DateTime<Utc>, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        diesel::sql_query("DELETE FROM member_link_challenges WHERE id IN (SELECT id FROM member_link_challenges WHERE expires_at<=now() ORDER BY expires_at LIMIT 128)").execute(&mut conn).await?;
+        cleanup_challenges(&mut conn, 128).await?;
         Ok(diesel::insert_into(challenges::table)
             .values((
                 challenges::id.eq(id),
@@ -504,9 +561,7 @@ impl Database {
                 challenges::profile_url.eq(actor.profile_url.as_deref().unwrap_or(&actor.id)),
                 challenges::outbox_url.eq(&actor.outbox),
                 challenges::actor_published_at.eq(actor.published),
-                challenges::expires_at.eq(diesel::dsl::sql::<diesel::sql_types::Timestamptz>(
-                    "now() + interval '30 minutes'",
-                )),
+                challenges::expires_at.eq(now.into_sql::<Timestamptz>() + 30.minutes()),
             ))
             .returning(challenges::expires_at)
             .get_result(&mut conn)
@@ -550,18 +605,16 @@ impl Database {
         let mut conn = self.pool.get().await.map_err(|_| FlowError::Unavailable)?;
         (&mut *conn)
             .transaction(async move |conn| {
-                let actor=evidence.actor();
-                let verified_at=evidence.verified_at();
+                let actor = evidence.actor();
+                let verified_at = evidence.verified_at();
                 // Serialize actor creation, then user -> session -> challenge. This
                 // lock order matches credential rotation and its cascading deletes.
                 let actor_digest = Sha256::digest(actor.id.as_bytes());
                 let key = i64::from_be_bytes(actor_digest[..8].try_into().expect("SHA-256"));
-                diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
-                    .bind::<diesel::sql_types::BigInt, _>(key)
+                diesel::select(super::pg_advisory_xact_lock(key))
                     .execute(conn)
                     .await?;
-                let legacy_claim =
-                    legacy::lookup(conn, &actor.handle, &actor.id).await?;
+                let legacy_claim = legacy::lookup(conn, &actor.handle, &actor.id).await?;
                 let owners = accounts::table
                     .filter(
                         accounts::actor_url
@@ -615,8 +668,7 @@ impl Database {
                 if current_owners != owners {
                     return Err(FlowError::Unauthenticated);
                 }
-                if legacy::lookup(conn, &actor.handle, &actor.id).await? != legacy_claim
-                {
+                if legacy::lookup(conn, &actor.handle, &actor.id).await? != legacy_claim {
                     // A different actor may have claimed the same legacy handle
                     // while this request waited for its member lock.
                     return Err(FlowError::LegacyIdentity);
@@ -641,14 +693,32 @@ impl Database {
                     }
                 }
                 match &evidence {
-                    LoginEvidence::Post{id,nonce,code,proof,initial}=>{
-                        let locked:ProofChallenge=challenges::table.find(*id).for_update().select(ChallengeRecord::as_select())
-                            .first::<ChallengeRecord>(conn).await.optional()?.ok_or(FlowError::InvalidChallenge)?.into();
-                        if locked.actor_url!=initial.actor_url || locked.handle!=initial.handle {return Err(FlowError::InvalidChallenge);}
-                        flow::validate_binding(&locked,nonce,code,session,Utc::now())?;
-                        flow::validate_proof(&locked,proof,Utc::now())?;
+                    LoginEvidence::Post {
+                        id,
+                        nonce,
+                        code,
+                        proof,
+                        initial,
+                    } => {
+                        let locked: ProofChallenge = challenges::table
+                            .find(*id)
+                            .for_update()
+                            .select(ChallengeRecord::as_select())
+                            .first::<ChallengeRecord>(conn)
+                            .await
+                            .optional()?
+                            .ok_or(FlowError::InvalidChallenge)?
+                            .into();
+                        if locked.actor_url != initial.actor_url || locked.handle != initial.handle
+                        {
+                            return Err(FlowError::InvalidChallenge);
+                        }
+                        flow::validate_binding(&locked, nonce, code, session, Utc::now())?;
+                        flow::validate_proof(&locked, proof, Utc::now())?;
                     }
-                    LoginEvidence::Api{nonce,proof}=>super::api_login::consume(conn,proof,nonce,session).await?,
+                    LoginEvidence::Api { nonce, proof } => {
+                        super::api_login::consume(conn, proof, nonce, session).await?
+                    }
                 }
                 let origin = safe_url(&actor.id)
                     .map_err(|_| FlowError::InvalidChallenge)?
@@ -677,16 +747,16 @@ impl Database {
                         accounts::display_name.eq(excluded(accounts::display_name)),
                         accounts::profile_url.eq(excluded(accounts::profile_url)),
                         accounts::verified_at.eq(excluded(accounts::verified_at)),
-                        accounts::account_created_at.eq(diesel::dsl::sql::<
-                            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-                        >(
-                            "COALESCE(EXCLUDED.account_created_at, member_linked_accounts.account_created_at)",
-                        )),
-                        accounts::account_created_at_verified_at.eq(diesel::dsl::sql::<
-                            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
-                        >(
-                            "COALESCE(EXCLUDED.account_created_at_verified_at, member_linked_accounts.account_created_at_verified_at)",
-                        )),
+                        accounts::account_created_at.eq(case_when(
+                            excluded(accounts::account_created_at).is_not_null(),
+                            excluded(accounts::account_created_at),
+                        )
+                        .otherwise(accounts::account_created_at)),
+                        accounts::account_created_at_verified_at.eq(case_when(
+                            excluded(accounts::account_created_at_verified_at).is_not_null(),
+                            excluded(accounts::account_created_at_verified_at),
+                        )
+                        .otherwise(accounts::account_created_at_verified_at)),
                         accounts::updated_at.eq(now),
                     ));
                 let attach = diesel::query_dsl::methods::FilterDsl::filter(
@@ -704,24 +774,24 @@ impl Database {
                     )) => return Err(FlowError::AlreadyLinked),
                     Err(_) => return Err(FlowError::Unavailable),
                 }
-                if let LoginEvidence::Post{id,proof,..}=&evidence {
-                let consumed = diesel::update(
-                    challenges::table
-                        .find(*id)
-                        .filter(challenges::consumed_at.is_null())
-                        .filter(challenges::expires_at.gt(now)),
-                )
-                .set((
-                    challenges::consumed_at.eq(Some(Utc::now())),
-                    challenges::verified_post_url.eq(Some(proof.post_id())),
-                ))
-                .execute(conn)
-                .await?;
-                if consumed != 1 {
-                    return Err(FlowError::InvalidChallenge);
+                if let LoginEvidence::Post { id, proof, .. } = &evidence {
+                    let consumed = diesel::update(
+                        challenges::table
+                            .find(*id)
+                            .filter(challenges::consumed_at.is_null())
+                            .filter(challenges::expires_at.gt(now)),
+                    )
+                    .set((
+                        challenges::consumed_at.eq(Some(Utc::now())),
+                        challenges::verified_post_url.eq(Some(proof.post_id())),
+                    ))
+                    .execute(conn)
+                    .await?;
+                    if consumed != 1 {
+                        return Err(FlowError::InvalidChallenge);
+                    }
                 }
-                }
-                legacy::pin_identity(conn,legacy_claim.as_ref(),&actor.id,verified_at).await?;
+                legacy::pin_identity(conn, legacy_claim.as_ref(), &actor.id, verified_at).await?;
                 let authentication = if session.is_none() || !owners.is_empty() {
                     SessionAuthentication::Federated
                 } else {

@@ -196,7 +196,7 @@ async fn profile_refresh_roundtrip_replace_failure_and_unlink_remain_private() {
     let mut conn = f.db.pool.get().await.unwrap();
     let row = row(&mut conn, f.grant.member.id).await.unwrap();
     assert!(row.avatar.is_none());
-    assert_eq!(row.emojis, "{}");
+    assert_eq!(row.emojis, serde_json::json!({}));
     assert!(auth::get_session(&f.db, &f.grant.token)
         .await
         .unwrap()

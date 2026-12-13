@@ -80,6 +80,23 @@ async fn software_media_import_supports_header_metadata_and_revision_cas() {
     .unwrap();
     assert!(saved.logo_available);
     assert_eq!(saved.revision, initial.revision + 2);
+    // The importer reads the two file aliases in one query. Swapping either
+    // join would make a later import compare against the wrong content.
+    let inventory = f.db.software_media_inventory().await.unwrap();
+    let item = &inventory[&f.name];
+    assert_eq!(item.revision, saved.revision);
+    assert_eq!(
+        item.logo_hash,
+        Some(ObjectRef::from_bytes(&logo).unwrap().hash)
+    );
+    assert_eq!(
+        item.header_hash,
+        Some(ObjectRef::from_bytes(&header).unwrap().hash)
+    );
+    assert_eq!(
+        item.header_metadata,
+        Some(serde_json::to_value(&metadata).unwrap())
+    );
     assert!(media::read(
         &f.db,
         Some(&store),

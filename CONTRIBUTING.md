@@ -13,7 +13,7 @@ GitHub Issues와 Pull Requests를 환영합니다. 버그 보고, 제안, 코드
 
 ## 개발과 검증
 
-Dioxus crate 버전은 `0.7.9`입니다. UI 실행·번들 빌드에는 같은 버전의 `dx`가 필요하지만, Cargo 점검에는 필요하지 않습니다. 먼저 [Linux 준비와 DB 검사](docs/dependency-policy.md)의 공개 도구를 설치합니다. ARM64 Linux에서는 `FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 설정합니다.
+Dioxus crate 버전은 `0.7.10`입니다. UI 실행·번들 빌드에는 같은 버전의 `dx`가 필요하지만, Cargo 점검에는 필요하지 않습니다. 먼저 [Linux 준비와 DB 검사](docs/dependency-policy.md)의 공개 도구를 설치합니다. ARM64 Linux에서는 `FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 설정합니다.
 
 ```sh
 python3 scripts/test-contribution-checks.py
@@ -30,7 +30,7 @@ python3 scripts/check-contribution.py quick
 DB가 필요 없는 화면 검토는 로컬에서 다음처럼 실행합니다.
 
 ```sh
-cargo install dioxus-cli --version 0.7.9 --locked
+cargo install dioxus-cli --version 0.7.10 --locked
 dx serve --web --fullstack true --bin fediversekr2 --addr 127.0.0.1 --port 12239 --open false --interactive false --locked
 ```
 

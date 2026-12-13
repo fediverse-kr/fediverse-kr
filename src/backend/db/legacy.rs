@@ -1,6 +1,18 @@
 //! Fixed SQL is limited to this offline adapter: the source is a different
 //! application's schema. No schema names or SQL come from a dump or CLI input.
-use super::{connect, Database};
+use super::{
+    connect,
+    schema::{
+        legacy::{
+            legacy_asset_files as inventory, legacy_asset_manifest as manifests,
+            legacy_import_state as imports, legacy_runtime_activation as approvals,
+        },
+        legacy_members as retained, member_legacy_claims as claims, stored_files as files,
+    },
+    Database,
+};
+use diesel::dsl::exists;
+
 use crate::backend::{
     federation::{http_signature::RsaHttpSigner, webfinger::AccountHandle},
     legacy::{ImportError as Error, ImportMode, ImportReport, TableCount},
@@ -15,6 +27,28 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub(super) mod activation;
 pub(super) mod assets;
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    // PostgreSQL name has the same string representation as text on the wire.
+    fn current_database() -> Text;
+    fn char_length(value: Nullable<Text>) -> Nullable<diesel::sql_types::Integer>;
+}
+
+async fn quarantined(conn: &mut AsyncPgConnection) -> diesel::QueryResult<bool> {
+    let (total, valid) = imports::table
+        .select((
+            diesel::dsl::count_star(),
+            diesel::dsl::count(imports::singleton).aggregate_filter(
+                imports::singleton
+                    .and(imports::state.eq("quarantined"))
+                    .and(imports::format_version.eq(1)),
+            ),
+        ))
+        .get_result::<(i64, i64)>(conn)
+        .await?;
+    Ok(total == 1 && valid == 1)
+}
 
 struct Mapping {
     source: &'static str,
@@ -79,6 +113,9 @@ const TARGET_TABLES: &[&str] = &[
     "member_linked_accounts",
     "member_link_challenges",
     "member_api_logins",
+    "member_dm_logins",
+    "directory_alert_events",
+    "directory_alert_outbox",
     "member_oauth_clients",
     "member_auth_rate_limits",
     "federation_instance_keys",
@@ -131,10 +168,10 @@ impl From<diesel::result::Error> for Error {
 async fn private_import_connection(url: &str) -> Result<AsyncPgConnection, Error> {
     let mut conn = connect(url).await.map_err(|_| Error::Connection)?;
     let expected = url::Url::parse(url).map_err(|_| Error::Configuration)?;
-    let actual = diesel::sql_query("SELECT current_database()::text AS name")
-        .get_result::<Name>(&mut conn)
+    let actual = diesel::select(current_database())
+        .get_result::<String>(&mut conn)
         .await?;
-    if actual.name != expected.path().trim_start_matches('/')
+    if actual != expected.path().trim_start_matches('/')
         || !flag(
             &mut conn,
             "SELECT inet_server_addr()='127.0.0.1'::inet AS value",
@@ -209,13 +246,11 @@ pub(super) async fn handle_reserved(
     conn: &mut AsyncPgConnection,
     handle: &str,
 ) -> Result<bool, super::StoreError> {
-    Ok(diesel::sql_query(
-        "SELECT EXISTS(SELECT 1 FROM public.member_legacy_claims WHERE handle=$1) AS value",
-    )
-    .bind::<Text, _>(handle.to_lowercase())
-    .get_result::<Flag>(conn)
-    .await?
-    .value)
+    Ok(diesel::select(exists(
+        claims::table.filter(claims::handle.eq(handle.to_lowercase())),
+    ))
+    .get_result(conn)
+    .await?)
 }
 
 /// Called BEFORE automatic migrations and before key / HTTP / worker startup.
@@ -231,11 +266,9 @@ pub(crate) async fn ensure_runtime_allowed(
         return Err(super::StoreError);
     }
     let mut conn = connect(url).await.map_err(|_| super::StoreError)?;
-    let actual_name = diesel::sql_query("SELECT current_database()::text AS name")
-        .get_result::<Name>(&mut conn)
-        .await
-        .map_err(|_| super::StoreError)?
-        .name;
+    let actual_name = diesel::select(current_database())
+        .get_result::<String>(&mut conn)
+        .await?;
     if actual_name.starts_with("fedkr_snapshot_") || actual_name.starts_with("fedkr_rehearsal_") {
         return Err(super::StoreError);
     }
@@ -253,11 +286,7 @@ pub(crate) async fn ensure_runtime_allowed(
     .await
     .map_err(|_| super::StoreError)?
     {
-        if count(&mut conn, "legacy_import_state")
-            .await
-            .map_err(|_| super::StoreError)?
-            != 0
-        {
+        if imports::table.count().get_result::<i64>(&mut conn).await? != 0 {
             if !activation::runtime_permitted(&mut conn, origin)
                 .await
                 .map_err(|_| super::StoreError)?
@@ -291,6 +320,26 @@ pub(crate) async fn ensure_runtime_allowed(
     Ok(())
 }
 
+const BEGIN_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    SET LOCAL TIME ZONE 'UTC';
+    SET LOCAL statement_timeout='60s';
+    SET LOCAL idle_in_transaction_session_timeout='120s';
+    SET LOCAL search_path=pg_catalog,public;";
+
+const BEGIN_IMPORT: &str = "BEGIN;
+    SET LOCAL TIME ZONE 'UTC';
+    SET LOCAL statement_timeout='60s';
+    SET LOCAL idle_in_transaction_session_timeout='120s';
+    SET LOCAL search_path=pg_catalog,public;";
+
+const SINGLE_ID_PRIMARY_KEY: &str = "SELECT EXISTS (
+    SELECT 1 FROM pg_class c
+    JOIN pg_namespace n ON n.oid=c.relnamespace
+    JOIN pg_index i ON i.indrelid=c.oid
+    JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=ANY(i.indkey)
+    WHERE n.nspname='public' AND c.relname=$1 AND c.relkind='r' AND i.indisprimary
+      AND i.indnkeyatts=1 AND a.attname='id') AS value";
+
 pub(crate) async fn import_snapshot(
     source_url: &str,
     target_url: &str,
@@ -304,7 +353,7 @@ pub(crate) async fn import_snapshot(
         return Err(Error::Configuration);
     }
     let mut source = private_import_connection(source_url).await?;
-    source.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout='60s'; SET LOCAL idle_in_transaction_session_timeout='120s'; SET LOCAL search_path=pg_catalog,public;").await?;
+    source.batch_execute(BEGIN_SNAPSHOT).await?;
     let mut target = private_import_connection(target_url).await?;
     // Session lock includes schema preparation and the preflight emptiness
     // check. A competing importer cannot change the destination between them.
@@ -314,80 +363,154 @@ pub(crate) async fn import_snapshot(
     let result = async {
         let source_tables = tables(&mut source).await?;
         if TABLES.iter().any(|m| !source_tables.contains(m.source))
-            || source_tables.iter().any(|t| !TABLES.iter().any(|m| m.source == t) && !EXCLUDED.contains(&t.as_str())) {
+            || source_tables
+                .iter()
+                .any(|t| !TABLES.iter().any(|m| m.source == t) && !EXCLUDED.contains(&t.as_str()))
+        {
             return Err(Error::Schema);
         }
         let target_tables = tables(&mut target).await?;
-        if target_tables.iter().any(|t| !TARGET_TABLES.contains(&t.as_str())) {
+        if target_tables
+            .iter()
+            .any(|t| !TARGET_TABLES.contains(&t.as_str()))
+        {
             return Err(Error::TargetNotEmpty);
         }
         let prior_import = target_tables.contains("legacy_import_state")
-            && count(&mut target,"legacy_import_state").await? == 1;
-        if target_tables.contains("legacy_runtime_activation") && count(&mut target,"legacy_runtime_activation").await? != 0 {
+            && imports::table
+                .count()
+                .get_result::<i64>(&mut target)
+                .await?
+                == 1;
+        if target_tables.contains("legacy_runtime_activation")
+            && diesel::select(exists(approvals::table.select(approvals::singleton)))
+                .get_result::<bool>(&mut target)
+                .await?
+        {
             return Err(Error::TargetNotEmpty);
         }
         if !prior_import {
             for name in &target_tables {
-                if name != "__diesel_schema_migrations" && count(&mut target,name).await? != 0 {
+                if name != "__diesel_schema_migrations" && count(&mut target, name).await? != 0 {
                     return Err(Error::TargetNotEmpty);
                 }
             }
         }
         // Schema preparation only. Dry-run rolls back ALL transferred rows and
         // the ledger, but intentionally leaves empty embedded tables reusable.
-        Database::migrate(target_url).await.map_err(|_| Error::Database)?;
-        target.batch_execute("BEGIN; SET LOCAL TIME ZONE 'UTC'; SET LOCAL statement_timeout='60s'; SET LOCAL idle_in_transaction_session_timeout='120s'; SET LOCAL search_path=pg_catalog,public;").await?;
+        Database::migrate(target_url)
+            .await
+            .map_err(|_| Error::Database)?;
+        target.batch_execute(BEGIN_IMPORT).await?;
         for m in TABLES {
             if columns(&mut source, m.source).await? != columns(&mut target, m.target).await? {
                 return Err(Error::Schema);
             }
-            let valid = diesel::sql_query("SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_index i ON i.indrelid=c.oid JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=ANY(i.indkey) WHERE n.nspname='public' AND c.relname=$1 AND c.relkind='r' AND i.indisprimary AND i.indnkeyatts=1 AND a.attname='id') AS value")
-                .bind::<Text,_>(m.source).get_result::<Flag>(&mut source).await?.value;
-            if !valid { return Err(Error::Schema); }
+            let valid = diesel::sql_query(SINGLE_ID_PRIMARY_KEY)
+                .bind::<Text, _>(m.source)
+                .get_result::<Flag>(&mut source)
+                .await?
+                .value;
+            if !valid {
+                return Err(Error::Schema);
+            }
         }
-        let ledger = diesel::sql_query("SELECT source_fingerprint AS name FROM public.legacy_import_state WHERE singleton")
-            .get_result::<Name>(&mut target).await.optional()?;
+        let ledger = imports::table
+            .find(true)
+            .select(imports::source_fingerprint)
+            .first::<String>(&mut target)
+            .await
+            .optional()?;
         if ledger.is_none() {
-            for name in TARGET_TABLES.iter().filter(|t| **t != "__diesel_schema_migrations") {
-                if count(&mut target, name).await? != 0 { return Err(Error::TargetNotEmpty); }
+            for name in TARGET_TABLES
+                .iter()
+                .filter(|t| **t != "__diesel_schema_migrations")
+            {
+                if count(&mut target, name).await? != 0 {
+                    return Err(Error::TargetNotEmpty);
+                }
             }
         }
         let mut digest = Sha256::new();
         let mut counts = Vec::new();
         for m in TABLES {
-            let rows = transfer_table(&mut source, &mut target, m, ledger.is_none(), &mut digest).await?;
-            counts.push(TableCount { table: m.source, rows });
+            let rows =
+                transfer_table(&mut source, &mut target, m, ledger.is_none(), &mut digest).await?;
+            counts.push(TableCount {
+                table: m.source,
+                rows,
+            });
         }
         let fingerprint = format!("{:x}", digest.finalize());
-        if ledger.as_ref().is_some_and(|old| old.name != fingerprint) { return Err(Error::Mismatch); }
+        if ledger.as_ref().is_some_and(|old| old != &fingerprint) {
+            return Err(Error::Mismatch);
+        }
         let reserved = prepare_identities(&mut target, ledger.is_none()).await?;
         validate_key(&mut target).await?;
         if ledger.is_none() {
+            target
+                .batch_execute("SET LOCAL fedkr.legacy_import = 'on'")
+                .await
+                .map_err(|_| Error::Data)?;
             for p in PROJECTIONS {
-                diesel::sql_query(format!("INSERT INTO public.{} ({}) {}", p.table, p.columns, p.select))
-                    .execute(&mut target).await.map_err(|_| Error::Data)?;
+                diesel::sql_query(format!(
+                    "INSERT INTO public.{} ({}) {}",
+                    p.table, p.columns, p.select
+                ))
+                .execute(&mut target)
+                .await
+                .map_err(|_| Error::Data)?;
             }
-            target.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await.map_err(|_| Error::Data)?;
+            target
+                .batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
+                .await
+                .map_err(|_| Error::Data)?;
         }
         validate_projection(&mut target).await?;
-        assets::verify_manifest_metadata(&mut target,&fingerprint).await?;
+        assets::verify_manifest_metadata(&mut target, &fingerprint).await?;
         let report = ImportReport {
-            outcome: if ledger.is_some() { "already_imported_verified" } else if mode == ImportMode::Apply { "applied_quarantined" } else { "dry_run_rolled_back" },
-            tables: counts, reserved_members: reserved,
-            display_names_adapted: diesel::sql_query("SELECT count(*) AS value FROM public.legacy_members WHERE display_name IS NULL OR display_name='' OR char_length(display_name)>64")
-                .get_result::<Number>(&mut target).await?.value,
+            outcome: if ledger.is_some() {
+                "already_imported_verified"
+            } else if mode == ImportMode::Apply {
+                "applied_quarantined"
+            } else {
+                "dry_run_rolled_back"
+            },
+            tables: counts,
+            reserved_members: reserved,
+            display_names_adapted: retained::table
+                .filter(
+                    retained::display_name
+                        .is_null()
+                        .or(retained::display_name.eq(""))
+                        .or(char_length(retained::display_name).gt(64)),
+                )
+                .count()
+                .get_result(&mut target)
+                .await?,
             external_asset_references: assets::reference_count(&mut target).await?,
             retained_signing_keys: count(&mut target, "legacy_instance_keys").await?,
             runtime_enabled: false,
         };
         if ledger.is_none() && mode == ImportMode::Apply {
-            diesel::sql_query("INSERT INTO public.legacy_import_state(singleton,source_fingerprint,format_version,state) VALUES(true,$1,1,'quarantined')")
-                .bind::<Text,_>(&fingerprint).execute(&mut target).await?;
+            diesel::insert_into(imports::table)
+                .values((
+                    imports::singleton.eq(true),
+                    imports::source_fingerprint.eq(&fingerprint),
+                    imports::format_version.eq(1),
+                    imports::state.eq("quarantined"),
+                ))
+                .execute(&mut target)
+                .await?;
         }
-        if ledger.is_some() || mode == ImportMode::DryRun { target.batch_execute("ROLLBACK").await?; }
-        else { target.batch_execute("COMMIT").await?; }
+        if ledger.is_some() || mode == ImportMode::DryRun {
+            target.batch_execute("ROLLBACK").await?;
+        } else {
+            target.batch_execute("COMMIT").await?;
+        }
         Ok(report)
-    }.await;
+    }
+    .await;
     // Explicit cleanup also covers schema, key and FK validation failures. Raw
     // database errors must never be printed (they can contain a full source row).
     if result.is_err() {
@@ -494,19 +617,23 @@ async fn prepare_identities(conn: &mut AsyncPgConnection, write: bool) -> Result
                 return Err(Error::Identity);
             }
             let canonical = handle.display().to_lowercase();
+            let member = uuid::Uuid::parse_str(&row.cursor).map_err(|_| Error::Identity)?;
             if write {
                 // Deferred FK is necessary until the membership projection is inserted.
-                diesel::sql_query(
-                    "INSERT INTO public.member_legacy_claims(member_id,handle) VALUES($1::uuid,$2)",
-                )
-                .bind::<Text, _>(&row.cursor)
-                .bind::<Text, _>(&canonical)
-                .execute(conn)
-                .await
-                .map_err(|_| Error::Identity)?;
+                diesel::insert_into(claims::table)
+                    .values((claims::member_id.eq(member), claims::handle.eq(&canonical)))
+                    .execute(conn)
+                    .await
+                    .map_err(|_| Error::Identity)?;
             } else {
-                let found = diesel::sql_query("SELECT EXISTS(SELECT 1 FROM public.member_legacy_claims WHERE member_id=$1::uuid AND handle=$2 AND actor_url IS NULL AND claimed_at IS NULL) AS value")
-                    .bind::<Text,_>(&row.cursor).bind::<Text,_>(&canonical).get_result::<Flag>(conn).await?.value;
+                let pending = claims::table
+                    .find(member)
+                    .filter(claims::handle.eq(&canonical))
+                    .filter(claims::actor_url.is_null())
+                    .filter(claims::claimed_at.is_null());
+                let found = diesel::select(exists(pending))
+                    .get_result::<bool>(conn)
+                    .await?;
                 if !found {
                     return Err(Error::Mismatch);
                 }
@@ -515,7 +642,7 @@ async fn prepare_identities(conn: &mut AsyncPgConnection, write: bool) -> Result
         }
         cursor = page.last().map(|r| r.cursor.clone());
     }
-    if count(conn, "member_legacy_claims").await? != total {
+    if claims::table.count().get_result::<i64>(conn).await? != total {
         return Err(Error::Mismatch);
     }
     Ok(total)
@@ -580,6 +707,9 @@ async fn validate_projection(conn: &mut AsyncPgConnection) -> Result<(), Error> 
         "profile_refresh_batches",
         "profile_refresh_jobs",
         "member_sessions",
+        "member_dm_logins",
+        "directory_alert_events",
+        "directory_alert_outbox",
         "member_linked_accounts",
         "member_link_challenges",
         "member_auth_rate_limits",
@@ -605,7 +735,24 @@ async fn validate_projection(conn: &mut AsyncPgConnection) -> Result<(), Error> 
             return Err(Error::Mismatch);
         }
     }
-    if flag(conn,"SELECT EXISTS(SELECT 1 FROM public.community_comments c JOIN public.community_comments p ON p.id=c.parent_id WHERE c.server_id<>p.server_id OR c.id=p.id) AS value").await? {
+    use super::schema::community_comments as comments;
+    let parent = diesel::alias!(comments as parent);
+    let invalid = comments::table
+        .inner_join(
+            parent.on(parent
+                .field(comments::id)
+                .nullable()
+                .eq(comments::parent_id)),
+        )
+        .filter(
+            comments::server_id
+                .ne(parent.field(comments::server_id))
+                .or(comments::id.eq(parent.field(comments::id))),
+        );
+    if diesel::select(exists(invalid))
+        .get_result::<bool>(conn)
+        .await?
+    {
         return Err(Error::Data);
     }
     Ok(())

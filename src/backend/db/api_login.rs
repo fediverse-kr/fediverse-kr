@@ -86,7 +86,7 @@ impl Database {
         (&mut *conn)
             .transaction::<_, StoreError, _>(async move |conn| {
                 // Global cap and unique key prevent both accidental and concurrent registration storms.
-                diesel::sql_query("SELECT pg_advisory_xact_lock(6810476213340)")
+                diesel::select(super::pg_advisory_xact_lock(6810476213340_i64))
                     .execute(conn)
                     .await?;
                 let count = clients::table
@@ -226,6 +226,10 @@ pub(super) async fn cancel_actor(
     let origin = url::Url::parse(actor)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
+    use super::dm_login::member_dm_logins as dm;
+    diesel::delete(dm::table.filter(dm::actor_url.eq(actor)))
+        .execute(conn)
+        .await?;
     // Server-first attempts do not know their account yet. Conservatively
     // invalidate outstanding unbound approvals at this origin on identity removal.
     diesel::delete(

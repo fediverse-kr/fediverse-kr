@@ -1,4 +1,5 @@
 pub mod activation;
+pub(crate) mod alerts;
 pub(crate) mod api_login;
 pub mod auth;
 pub mod catalog_editing;
@@ -9,6 +10,7 @@ pub mod config;
 pub mod crawler;
 pub mod db;
 pub mod directory;
+pub(crate) mod dm_login;
 pub mod federation;
 pub mod flow;
 pub mod hosting;
@@ -24,6 +26,7 @@ pub mod settings;
 pub mod site_management;
 pub mod site_moderation;
 pub mod site_registration;
+pub(crate) mod social;
 #[cfg(feature = "server")]
 pub(crate) mod software_media_import;
 pub mod storage;

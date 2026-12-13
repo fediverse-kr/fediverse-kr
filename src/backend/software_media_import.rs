@@ -1,16 +1,11 @@
 //! Offline, data-only software media import. The manifest is operator input;
 //! media publication still goes through ObjectStore and the catalog mutation fence.
-use super::{catalog_logos, db::Database};
+use super::catalog_logos;
 use crate::{
     directory::SoftwareMediaMetadata,
     moderation::catalog::{MediaRequest, MediaRole},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use diesel::{
-    prelude::*,
-    sql_types::{BigInt, Nullable, Text},
-};
-use diesel_async::RunQueryDsl;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,30 +59,6 @@ pub struct ImportReport {
     pub noops: usize,
 }
 
-#[derive(QueryableByName)]
-struct LiveRow {
-    #[diesel(sql_type=Text)]
-    name: String,
-    #[diesel(sql_type=BigInt)]
-    revision: i64,
-    #[diesel(sql_type=Nullable<Text>)]
-    logo_key: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
-    logo_hash: Option<String>,
-    #[diesel(sql_type=Nullable<BigInt>)]
-    logo_bytes: Option<i64>,
-    #[diesel(sql_type=Nullable<Text>)]
-    logo_metadata: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
-    header_key: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
-    header_hash: Option<String>,
-    #[diesel(sql_type=Nullable<BigInt>)]
-    header_bytes: Option<i64>,
-    #[diesel(sql_type=Nullable<Text>)]
-    header_metadata: Option<String>,
-}
-
 fn fail(message: &str) -> String {
     message.to_owned()
 }
@@ -139,28 +110,13 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
-fn metadata_matches(current: Option<&str>, value: &SoftwareMediaMetadata) -> Result<bool, String> {
-    Ok(
-        current.and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
-            == Some(
-                serde_json::to_value(value)
-                    .map_err(|_| fail("software media metadata could not be encoded"))?,
-            ),
-    )
-}
-
-async fn live_rows(db: &Database) -> Result<HashMap<String, LiveRow>, String> {
-    let mut conn = db
-        .pool
-        .get()
-        .await
-        .map_err(|_| fail("database unavailable"))?;
-    let rows = diesel::sql_query("SELECT s.name,coalesce(t.revision,0) AS revision,s.logo_key,lf.sha256 AS logo_hash,lf.byte_count AS logo_bytes,t.logo_metadata::text AS logo_metadata,t.header_key,hf.sha256 AS header_hash,hf.byte_count AS header_bytes,t.header_metadata::text AS header_metadata FROM catalog_software s LEFT JOIN catalog_software_state t ON t.software_id=s.id LEFT JOIN stored_files lf ON lf.object_key=s.logo_key LEFT JOIN stored_files hf ON hf.object_key=t.header_key")
-        .load::<LiveRow>(&mut conn).await.map_err(|_| fail("database unavailable"))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.name.clone(), row))
-        .collect())
+fn metadata_matches(
+    current: Option<&serde_json::Value>,
+    value: &SoftwareMediaMetadata,
+) -> Result<bool, String> {
+    let expected = serde_json::to_value(value)
+        .map_err(|_| fail("software media metadata could not be encoded"))?;
+    Ok(current == Some(&expected))
 }
 
 fn prepare_asset(root: &Path, asset: Asset, header: bool) -> Result<PreparedAsset, String> {
@@ -246,7 +202,10 @@ pub async fn run(path: &Path, dry_run: bool) -> Result<ImportReport, String> {
         .map_err(str::to_owned)?
         .db
         .clone();
-    let rows = live_rows(&db).await?;
+    let rows = db
+        .software_media_inventory()
+        .await
+        .map_err(|_| fail("database unavailable"))?;
     let mut assets = 0;
     let mut noops = 0;
     for item in &mut prepared {
@@ -261,7 +220,7 @@ pub async fn run(path: &Path, dry_run: bool) -> Result<ImportReport, String> {
             let same = live.logo_key.is_some()
                 && live.logo_hash.as_deref() == Some(asset.object.object.hash.as_str())
                 && live.logo_bytes == Some(asset.object.object.bytes)
-                && metadata_matches(live.logo_metadata.as_deref(), &asset.metadata)?;
+                && metadata_matches(live.logo_metadata.as_ref(), &asset.metadata)?;
             if live.revision == item.entry.revision && live.logo_key.is_some() && !same {
                 return Err(fail(
                     "software media import would replace an existing logo without a bound prestate",
@@ -278,7 +237,7 @@ pub async fn run(path: &Path, dry_run: bool) -> Result<ImportReport, String> {
             let same = live.header_key.is_some()
                 && live.header_hash.as_deref() == Some(asset.object.object.hash.as_str())
                 && live.header_bytes == Some(asset.object.object.bytes)
-                && metadata_matches(live.header_metadata.as_deref(), &asset.metadata)?;
+                && metadata_matches(live.header_metadata.as_ref(), &asset.metadata)?;
             if live.revision == item.entry.revision && live.header_key.is_some() && !same {
                 return Err(fail("software media import would replace an existing header without a bound prestate"));
             }

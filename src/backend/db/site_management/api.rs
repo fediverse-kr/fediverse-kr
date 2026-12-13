@@ -1,23 +1,17 @@
+use super::super::schema::{
+    directory_observations as observations, member_linked_accounts as accounts,
+};
 use super::*;
 use crate::backend::site_management::api_verification::{Candidate, Family, VerifiedApi};
 use chrono::{DateTime, Utc};
-use diesel::sql_types::Timestamptz;
 #[cfg(test)]
 mod tests;
 
-#[derive(QueryableByName)]
+#[derive(Queryable)]
 struct Linked {
-    #[diesel(sql_type=Text)]
     actor_url: String,
-    #[diesel(sql_type=Text)]
     handle: String,
-    #[diesel(sql_type=Timestamptz)]
     verified_at: DateTime<Utc>,
-}
-#[derive(QueryableByName)]
-struct Software {
-    #[diesel(sql_type=Text)]
-    software: String,
 }
 async fn candidate(
     conn: &mut AsyncPgConnection,
@@ -27,9 +21,15 @@ async fn candidate(
 ) -> Result<(Candidate, OwnerRow), Error> {
     // Member lock serializes unlink/reverification; do not disclose a private
     // site or take its lock until this account belongs to the caller.
-    let linked = diesel::sql_query("SELECT actor_url,handle,verified_at FROM member_linked_accounts WHERE id=$1 AND member_id=$2 AND provider IN ('activitypub_post','mastodon_oauth','misskey_miauth')")
-        .bind::<SqlUuid,_>(account_id).bind::<SqlUuid,_>(session.member.id)
-        .get_result::<Linked>(conn).await.optional()?.ok_or(Error::ApiNotOwner)?;
+    let linked = accounts::table
+        .find(account_id)
+        .filter(accounts::member_id.eq(session.member.id))
+        .filter(accounts::provider.eq_any(["activitypub_post", "mastodon_oauth", "misskey_miauth"]))
+        .select((accounts::actor_url, accounts::handle, accounts::verified_at))
+        .first::<Linked>(conn)
+        .await
+        .optional()?
+        .ok_or(Error::ApiNotOwner)?;
     let handle = crate::backend::federation::webfinger::AccountHandle::parse(&linked.handle)
         .map_err(|_| Error::ApiNotOwner)?;
     let actor = crate::backend::federation::transport::safe_url(&linked.actor_url)
@@ -41,14 +41,14 @@ async fn candidate(
     if row.owner_method.as_deref() == Some("dns") {
         return Err(Error::DnsPriority);
     }
-    let software = diesel::sql_query(
-        "SELECT coalesce(software,'') AS software FROM directory_observations WHERE site_id=$1",
-    )
-    .bind::<SqlUuid, _>(row.site_id)
-    .get_result::<Software>(conn)
-    .await
-    .optional()?
-    .ok_or(Error::ApiUnsupported)?;
+    let software = observations::table
+        .find(row.site_id)
+        .select(observations::software)
+        .first::<Option<String>>(conn)
+        .await
+        .optional()?
+        .ok_or(Error::ApiUnsupported)?
+        .unwrap_or_default();
     Ok((
         Candidate {
             member_id: session.member.id,
@@ -60,7 +60,7 @@ async fn candidate(
             site_id: row.site_id,
             domain: domain.to_owned(),
             revision: row.revision,
-            family: Family::parse(&software.software)?,
+            family: Family::parse(&software)?,
         },
         row,
     ))
@@ -86,17 +86,23 @@ impl Database {
         proof: &VerifiedApi,
     ) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            authorize_action(conn, session, true).await?;
-            let prior = proof.candidate();
-            if prior.member_id != session.member.id || prior.session_id != session.id { return Err(Error::ApiNotOwner); }
-            let (current, row) = candidate(conn, session, prior.account_id, &prior.domain).await?;
-            if current != *prior { return Err(Error::Conflict); }
-            audit(conn, &row, session.member.id, "api_claim").await?;
-            diesel::sql_query("UPDATE directory_site_details SET owner_id=$2,owner_method='api',revision=revision+1,updated_at=now() WHERE site_id=$1")
-                .bind::<SqlUuid,_>(row.site_id).bind::<SqlUuid,_>(session.member.id).execute(conn).await?;
-            // Pending DNS proofs retain priority and may supersede this claim.
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize_action(conn, session, true).await?;
+                let prior = proof.candidate();
+                if prior.member_id != session.member.id || prior.session_id != session.id {
+                    return Err(Error::ApiNotOwner);
+                }
+                let (current, row) =
+                    candidate(conn, session, prior.account_id, &prior.domain).await?;
+                if current != *prior {
+                    return Err(Error::Conflict);
+                }
+                audit(conn, &row, session.member.id, "api_claim").await?;
+                set_owner(conn, row.site_id, Some((session.member.id, "api"))).await?;
+                // Pending DNS proofs retain priority and may supersede this claim.
+                Ok(())
+            })
+            .await
     }
 }

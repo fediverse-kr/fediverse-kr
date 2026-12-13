@@ -19,7 +19,7 @@ GitHub Issues와 Pull Requests가 기여의 입구입니다. 저장소를 fork�
 
 ## 로컬 실행
 
-`Cargo.toml`은 Dioxus crate `0.7.9`를 고정합니다. CLI도 정확히 `0.7.9`를 사용합니다. 설치된 `dx --version`이 다르면 그 결과물은 이 프로젝트의 검증 증거로 사용하지 않습니다.
+`Cargo.toml`은 Dioxus crate `0.7.10`을 고정합니다. CLI도 정확히 `0.7.10`을 사용합니다. 설치된 `dx --version`이 다르면 그 결과물은 이 프로젝트의 검증 증거로 사용하지 않습니다.
 
 Linux 사전 점검은 [도구 설치·지원 대상·격리 DB 안내](dependency-policy.md)를 따릅니다. ARM64에서는 `FEDKR_TEST_TARGET=aarch64-unknown-linux-gnu`를 설정합니다.
 

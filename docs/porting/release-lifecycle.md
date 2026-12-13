@@ -7,7 +7,7 @@ HTTP와 워커는 이 서버 프로세스 하나에서 동작한다.
 
 ## Windows 개발 환경에서 재현
 
-프로젝트 루트에서 Dioxus CLI **0.7.9**와 잠긴 Cargo 의존성을 사용한다.
+프로젝트 루트에서 Dioxus CLI **0.7.10**과 잠긴 Cargo 의존성을 사용한다.
 `dioxus-cli-config` 라이브러리 버전 0.7.10과 실행 도구의 버전은 별개다.
 
 ```powershell
@@ -69,7 +69,7 @@ python3 scripts/check-linux-runtime.py \
 현재 호스트의 Windows PG17에 접근하거나 포트를 외부에 노출하지 않는다.
 `--rust-filter`는 실패 원인 좁히기용이며 이 옵션을 쓴 결과를 전체 테스트 통과로 세지 않는다.
 
-현재 WSL(Ubuntu 22.04, glibc 2.35)에서는 공식 CLI 0.7.9 Linux 바이너리가 요구하는
+이전 0.7.9 빌드 당시 WSL(Ubuntu 22.04, glibc 2.35)에서는 공식 CLI 0.7.9 Linux 바이너리가 요구하는
 `GLIBC_2.39`가 없어 바로 실행되지 않았다. 빌드 도구 캐시에만 Ubuntu 서명 저장소의
 `libc6 2.39-0ubuntu8` **바이너리**를 풀고 그 loader로 CLI를 실행해 자산을 처리했다.
 OS 패키지를 설치/업그레이드하지 않았고, 이 도구용 파일은 앱 배포물·Rust 의존성·저장소에

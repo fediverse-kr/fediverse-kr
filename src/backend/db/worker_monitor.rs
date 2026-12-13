@@ -7,7 +7,7 @@ use crate::{
     moderation::workers::{WorkerOverview, ISSUE_LIMIT},
 };
 use diesel::sql_types::{BigInt, Text};
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::RunQueryDsl;
 
 #[derive(diesel::QueryableByName)]
 struct JsonRow {
@@ -66,13 +66,12 @@ impl Database {
     ) -> Result<WorkerOverview, Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         (&mut *conn)
-            .transaction(async move |conn| {
+            .build_transaction()
+            .read_committed()
+            .run(async move |conn| {
                 // Require READ COMMITTED even if the DB default differs. The role
                 // check must see a completed revocation after it waits on the
                 // member lock; the following single statement is the snapshot.
-                diesel::sql_query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    .execute(conn)
-                    .await?;
                 moderation::authorize(conn, session, false).await?;
                 let row = diesel::sql_query(format!("{OVERVIEW}{JOB_ISSUE_WHERE}{OVERVIEW_TAIL}"))
                     .bind::<BigInt, _>(ISSUE_LIMIT as i64)

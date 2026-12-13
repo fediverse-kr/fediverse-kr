@@ -60,11 +60,10 @@ This mode runs the server tests with `--include-ignored --test-threads=1`. The c
 - Warn on duplicate transitive versions instead of forcing risky wholesale upgrades. Reject wildcard requirements in workspace manifests and ban OpenSSL/native-tls additions in favor of the existing rustls stack.
 - Deny unknown registries and Git repositories. crates.io and `https://github.com/DioxusLabs/components` are the only allowed sources. Both `Cargo.toml` and `Cargo.lock` pin the latter to revision `bf007c15d0cf4d04d3181cc46cf12325aa773955`. The manifest pin makes the previously locked revision explicit; it changes the lock source IDs for `dioxus-primitives` and `dioxus-attributes`, not their source commit or package versions.
 
-The current lock update is deliberately narrow: `h2` 0.4.16 fixes RUSTSEC-2026-0258, `rustls` 0.23.45 (and `rustls-webpki` 0.103.15) fixes RUSTSEC-2026-0285, and `chacha20` 0.10.2 replaces the yanked 0.10.1 release.
+The Dioxus 0.7.10 update keeps `dioxus-server` on 0.7.10. The `cookie` pin moves to 0.18.4; the lockfile also updates `rustix`, `serde_json`, `url`, and previously yanked dependencies. With this lockfile the WebAssembly graph passes. Both Linux server graphs still fail the advisory check:
 
-Two upstream issues remain intentionally visible and make the dependency gate fail closed:
-
-- RUSTSEC-2023-0071 is reported for `rsa` 0.9.10 and has no patched stable release. The application uses RSA private-key signing in federation, but this check does not establish an application exploit or quantify exposure. Do not suppress the advisory without a reviewed reachability/mitigation assessment; a signing implementation change requires separate review.
+- RUSTSEC-2026-0543 marks `chrono` as unmaintained, including 0.4.46. A patch-level upgrade cannot resolve a crate-wide maintenance advisory.
+- RUSTSEC-2023-0071 affects `rsa` 0.9.10. The application signs federation requests; changing the signing implementation requires separate review and interoperability checks.
 - RUSTSEC-2026-0253 affects transitive `lru` 0.16.4. The fix is in 0.18.2, outside `dioxus-server` 0.7.10's compatible requirement. Resolving it requires an upstream Dioxus update or a reviewed backport, not an unconstrained lockfile change.
 
 Do not add an advisory ignore merely to make a check pass. Record the risk and any explicit, release-specific operator acceptance without calling the security gate a PASS; do not turn it into a standing waiver. Resolving a finding requires an assessed mitigation or dependency/architecture update and verification of every supported graph.

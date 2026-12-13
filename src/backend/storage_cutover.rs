@@ -2,22 +2,8 @@
 //! Run after the old writer has stopped, before the new HTTP/workers start.
 use super::{
     db::StoreError,
-    storage::{Backend, Error, ObjectRef, ObjectStore},
+    storage::{Backend, Error, ObjectStore},
 };
-use diesel::{
-    prelude::*,
-    sql_types::{BigInt, Text},
-};
-use diesel_async::{AsyncConnection, RunQueryDsl};
-
-#[derive(QueryableByName)]
-struct StoredObject {
-    #[diesel(sql_type = Text)]
-    hash: String,
-    #[diesel(sql_type = BigInt)]
-    bytes: i64,
-}
-
 #[derive(serde::Serialize)]
 pub(crate) struct Report {
     dry_run: bool,
@@ -44,47 +30,48 @@ pub(crate) async fn run(dry_run: bool) -> Result<Report, &'static str> {
     let mutation = destination
         .try_mutation()
         .map_err(|_| "Media cutover lock unavailable")?;
-    let mut connection = db.pool.get().await.map_err(|_| "Database unavailable")?;
-    let result = (&mut *connection).transaction::<_, StoreError, _>(async |conn| {
-        // The offline transfer keeps this lock while verifying/copying remote
-        // objects. The ordinary HTTP pool's 15-second idle limit is too short.
-        diesel::sql_query("SET LOCAL idle_in_transaction_session_timeout = '10min'")
-            .execute(conn).await?;
-        diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE")
-            .execute(conn).await?;
-        let rows = diesel::sql_query("SELECT DISTINCT sha256 AS hash,byte_count AS bytes FROM stored_files ORDER BY sha256,byte_count")
-            .load::<StoredObject>(conn).await?;
-        let total = rows.len();
-        let mut missing = Vec::new();
-        let mut previous = None;
-        // Verify every referenced object before the first publication. Already
-        // migrated objects need no local copy, including new S3-only uploads.
-        for row in rows {
-            if previous.as_ref() == Some(&row.hash) {
-                return Err(StoreError);
+    let result = db
+        .with_cutover_inventory(|rows| async {
+            let total = rows.len();
+            let mut missing = Vec::new();
+            let mut previous = None;
+            // Verify every referenced object before the first publication. Already
+            // migrated objects need no local copy, including new S3-only uploads.
+            for object in rows {
+                if previous.as_ref() == Some(&object.hash) {
+                    return Err(StoreError);
+                }
+                previous = Some(object.hash.clone());
+                match destination.read(&object).await {
+                    Ok(_) => {}
+                    Err(Error::Missing) => {
+                        source.read(&object).await.map_err(|_| StoreError)?;
+                        missing.push(object);
+                    }
+                    Err(_) => return Err(StoreError),
+                }
             }
-            previous = Some(row.hash.clone());
-            let object = ObjectRef { hash: row.hash, bytes: row.bytes };
-            match destination.read(&object).await {
-                Ok(_) => {},
-                Err(Error::Missing) => {
-                    source.read(&object).await.map_err(|_| StoreError)?;
-                    missing.push(object);
-                },
-                Err(_) => return Err(StoreError),
+            let count = missing.len();
+            if !dry_run {
+                for object in missing {
+                    let bytes = source.read(&object).await.map_err(|_| StoreError)?;
+                    mutation
+                        .publish(object.clone(), bytes)
+                        .await
+                        .map_err(|_| StoreError)?;
+                    destination.read(&object).await.map_err(|_| StoreError)?;
+                }
             }
-        }
-        let count = missing.len();
-        if !dry_run {
-            for object in missing {
-                let bytes = source.read(&object).await.map_err(|_| StoreError)?;
-                mutation.publish(object.clone(), bytes).await.map_err(|_| StoreError)?;
-                destination.read(&object).await.map_err(|_| StoreError)?;
-            }
-        }
-        Ok(Report { dry_run, objects: total, already_present: total - count,
-            copied: if dry_run { 0 } else { count }, source_preserved: true })
-    }).await.map_err(|_| "Media cutover verification failed; local originals were preserved");
+            Ok(Report {
+                dry_run,
+                objects: total,
+                already_present: total - count,
+                copied: if dry_run { 0 } else { count },
+                source_preserved: true,
+            })
+        })
+        .await
+        .map_err(|_| "Media cutover verification failed; local originals were preserved");
     drop(mutation);
     result
 }

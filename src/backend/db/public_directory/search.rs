@@ -1,7 +1,6 @@
 use super::*;
 use crate::directory::ranking::diversify_by_family;
 use crate::directory::search::{FilterSoftware, SearchOptions, SearchPage, ServerQuery};
-use diesel_async::AsyncConnection;
 
 const FILTERS:&str=" AND ($1='' OR strpos(lower(concat_ws(' ',s.domain,s.name,o.observed_name,o.software,s.description,o.observed_description)),lower($1))>0)
     AND ($2='' OR lower(o.software)=lower($2))
@@ -47,8 +46,7 @@ impl Database {
     pub async fn search_sites(&self, q: &ServerQuery) -> Result<SearchPage, StoreError> {
         q.validate().map_err(|_| StoreError)?;
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        (&mut *conn).transaction(async move|conn|{
-            diesel::sql_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(conn).await?;
+        (&mut *conn).build_transaction().repeatable_read().read_only().run(async move|conn|{
             #[derive(QueryableByName)] struct Counts {#[diesel(sql_type=BigInt)] total:i64, #[diesel(sql_type=BigInt)] without_registration:i64}
             let counts=bindings(format!("SELECT count(*) FILTER (WHERE {REGISTRATION}) AS total,count(*) AS without_registration FROM directory_sites s LEFT JOIN directory_observations o ON o.site_id=s.id LEFT JOIN directory_site_details d ON d.site_id=s.id WHERE NOT s.is_hidden AND NOT s.is_force_hidden {FILTERS}"),q).get_result::<Counts>(conn).await?;
             // Only source-controlled SQL fragments may become ORDER BY.
@@ -84,7 +82,7 @@ impl Database {
             tag: String,
         }
         let mut software=diesel::sql_query("SELECT DISTINCT o.software AS name,left(coalesce(c.display_name,o.software),200) AS label,coalesce(nullif(c.family,''),o.software) AS family,ARRAY(SELECT v FROM unnest(CASE WHEN cardinality(c.categories)>0 THEN c.categories ELSE ARRAY[c.category_tag] END) v WHERE v IS NOT NULL LIMIT 32) AS categories FROM directory_sites s JOIN directory_observations o ON o.site_id=s.id LEFT JOIN LATERAL (SELECT c.* FROM catalog_software c WHERE lower(c.name)=lower(o.software) ORDER BY (c.name=o.software) DESC,c.name LIMIT 1) c ON true WHERE NOT s.is_hidden AND NOT s.is_force_hidden AND o.software IS NOT NULL AND octet_length(o.software)<=128 ORDER BY name LIMIT 501").load::<Item>(&mut conn).await?;
-        let mut categories=diesel::sql_query("SELECT name,left(label,200) AS label,left(coalesce(emoji,''),32) AS emoji FROM catalog_categories ORDER BY display_order,name LIMIT 201").load::<CategoryRow>(&mut conn).await?;
+        let mut categories = category_rows(&mut conn, None, 201, 0).await?;
         let mut tags=diesel::sql_query("SELECT DISTINCT t.tag FROM directory_sites s JOIN directory_site_details d ON d.site_id=s.id CROSS JOIN LATERAL unnest(d.tags) t(tag) WHERE NOT s.is_hidden AND NOT s.is_force_hidden AND t.tag IS NOT NULL AND octet_length(t.tag)<=128 ORDER BY t.tag LIMIT 201").load::<Tag>(&mut conn).await?;
         let truncated = software.len() > 500 || categories.len() > 200 || tags.len() > 200;
         software.truncate(500);

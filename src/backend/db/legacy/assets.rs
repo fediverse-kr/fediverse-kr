@@ -1,7 +1,7 @@
 //! Quarantined asset inventory. All SQL and private storage keys stay here.
 use super::*;
 use crate::backend::legacy_assets::{self, Bundle, Error as AssetError, Report};
-use diesel::sql_types::Array;
+use diesel::dsl::{count_star, max, min, sum};
 use std::collections::BTreeMap;
 
 const REFERENCES: &str = "WITH asset_references AS (
@@ -38,19 +38,24 @@ pub(super) async fn reference_count(conn: &mut AsyncPgConnection) -> Result<i64,
     .value)
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable)]
 struct Manifest {
-    #[diesel(sql_type = Text)]
     source_fingerprint: String,
-    #[diesel(sql_type = BigInt)]
     object_count: i64,
-    #[diesel(sql_type = BigInt)]
     byte_count: i64,
 }
 
 async fn manifest(conn: &mut AsyncPgConnection) -> Result<Option<Manifest>, Error> {
-    Ok(diesel::sql_query("SELECT source_fingerprint,object_count,byte_count FROM public.legacy_asset_manifest WHERE singleton")
-        .get_result(conn).await.optional()?)
+    Ok(manifests::table
+        .find(true)
+        .select((
+            manifests::source_fingerprint,
+            manifests::object_count,
+            manifests::byte_count,
+        ))
+        .first(conn)
+        .await
+        .optional()?)
 }
 
 /// Importer may revalidate a supplementary manifest without claiming to have
@@ -60,8 +65,12 @@ pub(super) async fn verify_manifest_metadata(
     fingerprint: &str,
 ) -> Result<(), Error> {
     let Some(m) = manifest(conn).await? else {
-        return if count(conn, "legacy_asset_files").await? == 0
-            && count(conn, "stored_files").await? == 0
+        return if !diesel::select(
+            exists(inventory::table.select(inventory::object_key))
+                .or(exists(files::table.select(files::object_key))),
+        )
+        .get_result::<bool>(conn)
+        .await?
         {
             Ok(())
         } else {
@@ -69,11 +78,17 @@ pub(super) async fn verify_manifest_metadata(
         };
     };
     validate_references(conn).await?;
-    let totals = diesel::sql_query("SELECT ''::text AS source_fingerprint,count(*) AS object_count,coalesce(sum(byte_count),0)::bigint AS byte_count FROM public.legacy_asset_files")
-        .get_result::<Manifest>(conn).await?;
-    if m.source_fingerprint != fingerprint || m.object_count != totals.object_count || m.byte_count != totals.byte_count
+    let (objects, bytes) = inventory::table
+        .select((count_star(), super::super::int8(sum(inventory::byte_count))))
+        .get_result::<(i64, Option<i64>)>(conn)
+        .await?;
+    let conflicting_sizes = inventory::table
+        .group_by(inventory::sha256)
+        .having(min(inventory::byte_count).ne(max(inventory::byte_count)))
+        .select(inventory::sha256);
+    if m.source_fingerprint != fingerprint || m.object_count != objects || m.byte_count != bytes.unwrap_or(0)
         || flag(conn, &format!("{REFERENCES} SELECT EXISTS((SELECT object_key FROM asset_references EXCEPT SELECT object_key FROM public.legacy_asset_files) UNION ALL (SELECT object_key FROM public.legacy_asset_files EXCEPT SELECT object_key FROM asset_references)) AS value")).await?
-        || flag(conn,"SELECT EXISTS(SELECT 1 FROM public.legacy_asset_files GROUP BY sha256 HAVING min(byte_count)<>max(byte_count)) AS value").await? {
+        || diesel::select(exists(conflicting_sizes)).get_result::<bool>(conn).await? {
         return Err(Error::Mismatch);
     }
     if flag(conn,"SELECT EXISTS((SELECT object_key,sha256,byte_count FROM public.legacy_asset_files EXCEPT SELECT object_key,sha256,byte_count FROM public.stored_files) UNION ALL (SELECT object_key,sha256,byte_count FROM public.stored_files EXCEPT SELECT object_key,sha256,byte_count FROM public.legacy_asset_files)) AS value").await? {return Err(Error::Mismatch)}
@@ -116,16 +131,6 @@ async fn verify_retained(conn: &mut AsyncPgConnection, fingerprint: &str) -> Res
     validate_projection(conn).await
 }
 
-#[derive(QueryableByName)]
-struct Stored {
-    #[diesel(sql_type = Text)]
-    object_key: String,
-    #[diesel(sql_type = Text)]
-    sha256: String,
-    #[diesel(sql_type = BigInt)]
-    byte_count: i64,
-}
-
 pub(crate) async fn preserve_legacy_assets(
     target_url: &str,
     paths: &Bundle,
@@ -148,14 +153,17 @@ pub(crate) async fn preserve_legacy_assets(
     {
         return Err(AssetError::Inventory);
     }
-    if !flag(&mut conn,"SELECT count(*)=1 AND bool_and(singleton AND state='quarantined' AND format_version=1) AS value FROM public.legacy_import_state").await.map_err(asset_error)? {
+    if !quarantined(&mut conn)
+        .await
+        .map_err(|_| AssetError::Database)?
+    {
         return Err(AssetError::Inventory);
     }
     if available.contains("legacy_runtime_activation")
-        && count(&mut conn, "legacy_runtime_activation")
+        && diesel::select(exists(approvals::table.select(approvals::singleton)))
+            .get_result::<bool>(&mut conn)
             .await
-            .map_err(asset_error)?
-            != 0
+            .map_err(|_| AssetError::Database)?
     {
         return Err(AssetError::Inventory);
     }
@@ -188,8 +196,14 @@ pub(super) async fn preserve_transaction(
     paths: &Bundle,
     apply: bool,
 ) -> Result<Report, AssetError> {
-    let fingerprint=diesel::sql_query("SELECT source_fingerprint AS name FROM public.legacy_import_state WHERE singleton AND state='quarantined' AND format_version=1")
-        .get_result::<Name>(conn).await.map_err(|_|AssetError::Inventory)?.name;
+    let fingerprint = imports::table
+        .find(true)
+        .filter(imports::state.eq("quarantined"))
+        .filter(imports::format_version.eq(1))
+        .select(imports::source_fingerprint)
+        .first::<String>(conn)
+        .await
+        .map_err(|_| AssetError::Inventory)?;
     verify_retained(conn, &fingerprint)
         .await
         .map_err(asset_error)?;
@@ -227,9 +241,17 @@ pub(super) async fn preserve_transaction(
         if page.is_empty() {
             break;
         }
-        let stored:BTreeMap<_,_>=diesel::sql_query("SELECT object_key,sha256,byte_count FROM public.legacy_asset_files WHERE object_key=ANY($1)")
-            .bind::<Array<Text>,_>(&page).load::<Stored>(conn).await.map_err(|_|AssetError::Database)?
-            .into_iter().map(|r|(r.object_key,(r.sha256,r.byte_count))).collect();
+        let stored: BTreeMap<_, _> = inventory::table
+            .filter(inventory::object_key.eq_any(&page))
+            .select((
+                inventory::object_key,
+                (inventory::sha256, inventory::byte_count),
+            ))
+            .load::<(String, (String, i64))>(conn)
+            .await
+            .map_err(|_| AssetError::Database)?
+            .into_iter()
+            .collect();
         for name in &page {
             legacy_assets::key(name)?;
             let expected = stored.get(name).cloned();
@@ -255,9 +277,15 @@ pub(super) async fn preserve_transaction(
             }
             .await?;
             if apply && !existing {
-                diesel::sql_query("INSERT INTO public.legacy_asset_files(object_key,sha256,byte_count) VALUES($1,$2,$3)")
-                    .bind::<Text,_>(name).bind::<Text,_>(&hash).bind::<BigInt,_>(bytes)
-                    .execute(conn).await.map_err(|_|AssetError::Database)?;
+                diesel::insert_into(inventory::table)
+                    .values((
+                        inventory::object_key.eq(name),
+                        inventory::sha256.eq(&hash),
+                        inventory::byte_count.eq(bytes),
+                    ))
+                    .execute(conn)
+                    .await
+                    .map_err(|_| AssetError::Database)?;
             }
             report.objects += 1;
             report.bytes = report
@@ -269,10 +297,27 @@ pub(super) async fn preserve_transaction(
         cursor = page.last().cloned();
     }
     if apply && !existing {
-        diesel::sql_query("INSERT INTO public.stored_files(object_key,sha256,byte_count) SELECT object_key,sha256,byte_count FROM public.legacy_asset_files").execute(conn).await.map_err(|_|AssetError::Database)?;
-        diesel::sql_query("INSERT INTO public.legacy_asset_manifest(singleton,source_fingerprint,object_count,byte_count) VALUES(true,$1,$2,$3)")
-            .bind::<Text,_>(&fingerprint).bind::<BigInt,_>(report.objects).bind::<BigInt,_>(report.bytes)
-            .execute(conn).await.map_err(|_|AssetError::Database)?;
+        let rows = inventory::table.select((
+            inventory::object_key,
+            inventory::sha256,
+            inventory::byte_count,
+        ));
+        diesel::insert_into(files::table)
+            .values(rows)
+            .into_columns((files::object_key, files::sha256, files::byte_count))
+            .execute(conn)
+            .await
+            .map_err(|_| AssetError::Database)?;
+        diesel::insert_into(manifests::table)
+            .values((
+                manifests::singleton.eq(true),
+                manifests::source_fingerprint.eq(&fingerprint),
+                manifests::object_count.eq(report.objects),
+                manifests::byte_count.eq(report.bytes),
+            ))
+            .execute(conn)
+            .await
+            .map_err(|_| AssetError::Database)?;
         verify_manifest_metadata(conn, &fingerprint)
             .await
             .map_err(asset_error)?;

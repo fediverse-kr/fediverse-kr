@@ -1,6 +1,14 @@
 //! Administrator -> site -> detail. Share owner revisions and manual queue;
 //! never overwrite editorial fields while changing unrelated moderation flags.
-use super::{locked_site, queue_refresh, Database, DomainRow};
+use super::super::schema::{
+    community_comments as comments, community_reports as reports,
+    directory_health_checks as health, directory_observations as obs, legacy_health_checks,
+    legacy_sites, member_users as users, moderation_events as events,
+};
+use super::super::{char_length, left_text, lower, revision_or_zero, strpos, text_or};
+use super::{
+    details, edits, jobs, locked_site, owners, queue_refresh, sites, Database, RefreshRow,
+};
 use crate::{
     backend::{
         auth::AuthenticatedSession,
@@ -12,14 +20,15 @@ use crate::{
         site_management,
         site_moderation::{self as domain, Command, DeleteCommand},
     },
-    directory::management::SiteEdit,
     moderation::sites::{
         Action, Change, DeleteImpact, DeleteRequest, Event, History, Request, Site, SitePage,
     },
 };
+#[cfg(test)]
+use diesel::sql_types::{Array, Text};
 use diesel::{
+    dsl::{array_to_string, now},
     prelude::*,
-    sql_types::{Array, BigInt, Text, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -33,33 +42,172 @@ fn owner_error(e: site_management::Error) -> Error {
         _ => Error::Unavailable,
     }
 }
+#[cfg(test)]
 #[derive(QueryableByName)]
 struct JsonRow {
     #[diesel(sql_type=Text)]
     value: String,
 }
-#[derive(QueryableByName)]
-struct Count {
-    #[diesel(sql_type=BigInt)]
-    value: i64,
-}
-#[derive(QueryableByName)]
-struct Key {
-    #[diesel(sql_type=Text)]
-    key: String,
-}
-const SELECT: &str = "SELECT jsonb_build_object('id',s.id,'domain',s.domain,'name',left(coalesce(s.name,o.observed_name,s.domain),200),'revision',coalesce(d.revision,0),'hidden',s.is_hidden,'force_hidden',s.is_force_hidden,'closed',s.is_closed,'invite_only',d.invite_only,'tags',left(coalesce(array_to_string(d.tags,', '),''),600),'tags_truncated',char_length(coalesce(array_to_string(d.tags,', '),''))>600,'software',left(o.software,100),'users',o.user_count,'owner_name',left(u.display_name,80),'refresh',(SELECT jsonb_build_object('state',CASE WHEN j.state='dead' OR (j.state='complete' AND j.last_error IS NOT NULL) THEN 'failed' ELSE j.state END,'requested_at',d.refresh_requested_at) FROM directory_jobs j WHERE j.id=d.refresh_job_id))::text AS value FROM directory_sites s LEFT JOIN directory_site_details d ON d.site_id=s.id LEFT JOIN member_users u ON u.id=d.owner_id LEFT JOIN directory_observations o ON o.site_id=s.id";
+#[cfg(test)]
 fn dto<T: serde::de::DeserializeOwned>(row: JsonRow) -> Result<T, Error> {
     serde_json::from_str(&row.value).map_err(|_| Error::Unavailable)
 }
+#[derive(Queryable)]
+struct SiteRow {
+    id: Uuid,
+    domain: String,
+    name: String,
+    revision: i64,
+    hidden: bool,
+    force_hidden: bool,
+    closed: bool,
+    invite_only: Option<bool>,
+    tags: String,
+    tags_truncated: bool,
+    software: Option<String>,
+    users: Option<i64>,
+    owner_name: Option<String>,
+    refresh: RefreshRow,
+}
+impl SiteRow {
+    fn into_site(self) -> Result<Site, Error> {
+        Ok(Site {
+            id: self.id.to_string(),
+            domain: self.domain,
+            name: self.name,
+            revision: self.revision,
+            hidden: self.hidden,
+            force_hidden: self.force_hidden,
+            closed: self.closed,
+            invite_only: self.invite_only,
+            tags: self.tags,
+            tags_truncated: self.tags_truncated,
+            software: self.software,
+            users: self.users,
+            owner_name: self.owner_name,
+            refresh: self.refresh.status().map_err(owner_error)?,
+        })
+    }
+}
+
+enum Selection<'a> {
+    One(Uuid),
+    Page {
+        query: &'a str,
+        status: domain::Visibility,
+        order: domain::Order,
+        page: u32,
+    },
+}
+async fn select_sites(
+    conn: &mut AsyncPgConnection,
+    selection: Selection<'_>,
+) -> Result<Vec<SiteRow>, Error> {
+    use domain::{Order, Visibility};
+    let tags = text_or(
+        array_to_string(details::tags.nullable(), ", ").nullable(),
+        "",
+    );
+    let name = text_or(
+        sites::name,
+        text_or(obs::observed_name.nullable(), sites::domain),
+    );
+    let mut rows = sites::table
+        .left_join(details::table.on(details::site_id.eq(sites::id)))
+        .left_join(users::table.on(users::id.nullable().eq(details::owner_id.nullable())))
+        .left_join(obs::table.on(obs::site_id.eq(sites::id)))
+        .left_join(jobs::table.on(jobs::id.nullable().eq(details::refresh_job_id.nullable())))
+        .select((
+            sites::id,
+            sites::domain,
+            left_text(name, 200),
+            revision_or_zero(details::revision.nullable(), 0_i64),
+            sites::is_hidden,
+            sites::is_force_hidden,
+            sites::is_closed,
+            details::invite_only.nullable(),
+            left_text(tags, 600),
+            char_length(tags).gt(600),
+            left_text(obs::software.assume_not_null(), 100).nullable(),
+            obs::user_count.nullable(),
+            left_text(users::display_name, 80).nullable(),
+            (
+                jobs::state.nullable(),
+                jobs::last_error.nullable().is_not_null(),
+                details::refresh_requested_at.nullable(),
+            ),
+        ))
+        .into_boxed::<diesel::pg::Pg>();
+    match selection {
+        Selection::One(id) => rows = rows.filter(sites::id.eq(id)).limit(1),
+        Selection::Page {
+            query,
+            status,
+            order,
+            page,
+        } => {
+            if !query.is_empty() {
+                // Search full names, not the display projection. % and _ are literal.
+                rows = rows.filter(
+                    strpos(lower(sites::domain), lower(query)).gt(0).or(strpos(
+                        lower(name),
+                        lower(query),
+                    )
+                    .gt(0)),
+                );
+            }
+            rows = match status {
+                Visibility::All => rows,
+                Visibility::Visible => rows
+                    .filter(sites::is_hidden.eq(false))
+                    .filter(sites::is_force_hidden.eq(false)),
+                Visibility::Hidden => rows.filter(sites::is_hidden),
+                Visibility::ForceHidden => rows.filter(sites::is_force_hidden),
+                Visibility::Closed => rows.filter(sites::is_closed),
+            };
+            rows = match order {
+                Order::Domain => rows.order((sites::domain, sites::id)),
+                Order::Recent => rows.order((sites::created_at.desc(), sites::id.desc())),
+                Order::Users => rows.order((
+                    obs::user_count.nullable().desc().nulls_last(),
+                    sites::domain,
+                    sites::id,
+                )),
+            };
+            rows = rows.limit(25).offset(i64::from(page) * 24);
+        }
+    }
+    Ok(rows.load(conn).await?)
+}
 async fn detail(conn: &mut AsyncPgConnection, id: Uuid) -> Result<Site, Error> {
-    let row = diesel::sql_query(format!("{SELECT} WHERE s.id=$1"))
-        .bind::<SqlUuid, _>(id)
-        .get_result::<JsonRow>(conn)
-        .await
-        .optional()?
-        .ok_or(Error::Missing)?;
-    dto(row)
+    select_sites(conn, Selection::One(id))
+        .await?
+        .pop()
+        .ok_or(Error::Missing)?
+        .into_site()
+}
+
+#[derive(Queryable)]
+struct HistoryRow {
+    id: Uuid,
+    revision: i64,
+    actor_name: Option<String>,
+    note: Option<String>,
+    change: Option<serde_json::Value>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+impl HistoryRow {
+    fn into_event(self) -> Result<Event, Error> {
+        Ok(Event {
+            id: self.id.to_string(),
+            revision: self.revision,
+            actor_name: self.actor_name,
+            note: self.note.ok_or(Error::Unavailable)?,
+            change: serde_json::from_value(self.change.ok_or(Error::Unavailable)?)
+                .map_err(|_| Error::Unavailable)?,
+            created_at: self.created_at.to_rfc3339(),
+        })
+    }
 }
 fn label(value: Option<bool>) -> String {
     match value {
@@ -81,25 +229,20 @@ fn change(field: &str, before: String, after: String) -> Change {
 
 async fn delete_impact(conn: &mut AsyncPgConnection, id: Uuid) -> Result<DeleteImpact, Error> {
     let site = detail(conn, id).await?;
-    let comments =
-        diesel::sql_query("SELECT count(*) AS value FROM community_comments WHERE server_id=$1")
-            .bind::<SqlUuid, _>(id)
-            .get_result::<Count>(conn)
-            .await?
-            .value;
-    let reports = diesel::sql_query("SELECT count(*) AS value FROM community_reports r WHERE EXISTS(SELECT 1 FROM community_comments c WHERE c.id=r.comment_id AND c.server_id=$1)")
-        .bind::<SqlUuid, _>(id)
-        .get_result::<Count>(conn)
-        .await?
-        .value;
+    let target_comments = comments::table.filter(comments::server_id.eq(id));
+    let comments = target_comments.count().get_result(conn).await?;
+    let reports = reports::table
+        .filter(reports::comment_id.eq_any(target_comments.select(comments::id.nullable())))
+        .count()
+        .get_result(conn)
+        .await?;
     // The runtime health projection already includes imported health samples.
     // Counting legacy_health_checks as well would double-count imported rows.
-    let health_checks =
-        diesel::sql_query("SELECT count(*) AS value FROM directory_health_checks WHERE site_id=$1")
-            .bind::<SqlUuid, _>(id)
-            .get_result::<Count>(conn)
-            .await?
-            .value;
+    let health_checks = health::table
+        .filter(health::site_id.eq(id))
+        .count()
+        .get_result(conn)
+        .await?;
     Ok(DeleteImpact {
         site,
         comments,
@@ -123,13 +266,17 @@ async fn deletion_audit(
     // physical deletion through this audit record.
     let before = format!("site={id};rev={revision}");
     let after = format!("deleted;c={comments};r={reports};h={health_checks}");
-    diesel::sql_query("INSERT INTO moderation_events(id,actor_id,target_kind,target_id,action,before_state,after_state,note) VALUES($1,$2,'site',$3,'delete_site',$4,$5,$6)")
-        .bind::<SqlUuid, _>(Uuid::new_v4())
-        .bind::<SqlUuid, _>(actor)
-        .bind::<SqlUuid, _>(id)
-        .bind::<Text, _>(before)
-        .bind::<Text, _>(after)
-        .bind::<Text, _>(note)
+    diesel::insert_into(events::table)
+        .values((
+            events::id.eq(Uuid::new_v4()),
+            events::actor_id.eq(actor),
+            events::target_kind.eq("site"),
+            events::target_id.eq(id),
+            events::action.eq("delete_site"),
+            events::before_state.eq(before),
+            events::after_state.eq(after),
+            events::note.eq(note),
+        ))
         .execute(conn)
         .await?;
     Ok(())
@@ -148,13 +295,30 @@ impl Database {
         let status = domain::filter(status)?;
         let order = domain::order(sort)?;
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move|conn|{
-            authorize(conn,s,false).await?;
-            // strpos is a literal search: % and _ never become SQL wildcards.
-            let rows=diesel::sql_query(format!("{SELECT} WHERE (strpos(lower(s.domain),lower($1))>0 OR strpos(lower(coalesce(s.name,o.observed_name,'')),lower($1))>0) AND ($2='all' OR ($2='visible' AND NOT s.is_hidden AND NOT s.is_force_hidden) OR ($2='hidden' AND s.is_hidden) OR ($2='force_hidden' AND s.is_force_hidden) OR ($2='closed' AND s.is_closed)) ORDER BY {order} LIMIT 25 OFFSET $3"))
-                .bind::<Text,_>(&query).bind::<Text,_>(status).bind::<BigInt,_>(i64::from(page)*24).load::<JsonRow>(conn).await?;
-            Ok(SitePage{has_next:rows.len()>24,page,sites:rows.into_iter().take(24).map(dto).collect::<Result<_,_>>()?})
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize(conn, s, false).await?;
+                let rows = select_sites(
+                    conn,
+                    Selection::Page {
+                        query: &query,
+                        status,
+                        order,
+                        page,
+                    },
+                )
+                .await?;
+                Ok(SitePage {
+                    has_next: rows.len() > 24,
+                    page,
+                    sites: rows
+                        .into_iter()
+                        .take(24)
+                        .map(SiteRow::into_site)
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .await
     }
     pub async fn moderation_site(&self, s: &AuthenticatedSession, id: Uuid) -> Result<Site, Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
@@ -192,60 +356,68 @@ impl Database {
                 // This takes the established site -> detail lock. It conflicts
                 // with community writers' FOR SHARE site lock before any comment
                 // rows are detached.
-                let row = locked_site(conn, &command.domain).await.map_err(owner_error)?;
+                let row = locked_site(conn, &command.domain)
+                    .await
+                    .map_err(owner_error)?;
                 if row.site_id != command.id || row.revision != command.revision {
                     return Err(Error::Conflict);
                 }
 
                 let impact = delete_impact(conn, command.id).await?;
-                let favicon_keys = diesel::sql_query("SELECT favicon_key AS key FROM legacy_sites WHERE id=$1 AND favicon_key LIKE 'favicons/%'")
-                    .bind::<SqlUuid, _>(command.id)
-                    .load::<Key>(conn)
-                    .await?
-                    .into_iter()
-                    .map(|row| row.key)
-                    .collect::<Vec<_>>();
+                let favicon_keys = legacy_sites::table
+                    .find(command.id)
+                    .filter(legacy_sites::favicon_key.like("favicons/%"))
+                    .select(legacy_sites::favicon_key.assume_not_null())
+                    .load::<String>(conn)
+                    .await?;
 
                 // Old imported data can contain a reply on another site whose
                 // parent is a comment being removed. Preserve that unrelated
                 // reply as a root instead of cascading it or failing deferred FK
                 // validation at commit.
-                diesel::sql_query("UPDATE community_comments SET parent_id=NULL WHERE server_id<>$1 AND parent_id IN (SELECT id FROM community_comments WHERE server_id=$1)")
-                    .bind::<SqlUuid, _>(command.id)
-                    .execute(conn)
-                    .await?;
+                let removed_comments = diesel::alias!(comments as removed_comments);
+                let parent_ids = removed_comments
+                    .filter(removed_comments.field(comments::server_id).eq(command.id))
+                    .select(removed_comments.field(comments::id).nullable());
+                diesel::update(
+                    comments::table
+                        .filter(comments::server_id.ne(command.id))
+                        .filter(comments::parent_id.eq_any(parent_ids)),
+                )
+                .set(comments::parent_id.eq(None::<Uuid>))
+                .execute(conn)
+                .await?;
                 // Reports and their existing evidence remain. Only their link to
                 // a physically removed comment is cleared.
-                diesel::sql_query("UPDATE community_reports SET comment_id=NULL WHERE comment_id IN (SELECT id FROM community_comments WHERE server_id=$1)")
-                    .bind::<SqlUuid, _>(command.id)
-                    .execute(conn)
-                    .await?;
-                diesel::sql_query("DELETE FROM community_comments WHERE server_id=$1")
-                    .bind::<SqlUuid, _>(command.id)
-                    .execute(conn)
-                    .await?;
+                let target_comments = comments::table.filter(comments::server_id.eq(command.id));
+                diesel::update(reports::table.filter(
+                    reports::comment_id.eq_any(target_comments.select(comments::id.nullable())),
+                ))
+                .set(reports::comment_id.eq(None::<Uuid>))
+                .execute(conn)
+                .await?;
+                diesel::delete(target_comments).execute(conn).await?;
                 // These are runtime projections, not the source archive/export.
                 // Delete their exact target rows before the deferred legacy FKs
                 // can block the directory-site removal.
-                diesel::sql_query("DELETE FROM legacy_health_checks WHERE server_id=$1")
-                    .bind::<SqlUuid, _>(command.id)
-                    .execute(conn)
-                    .await?;
-                diesel::sql_query("DELETE FROM legacy_sites WHERE id=$1")
-                    .bind::<SqlUuid, _>(command.id)
+                diesel::delete(
+                    legacy_health_checks::table
+                        .filter(legacy_health_checks::server_id.eq(command.id)),
+                )
+                .execute(conn)
+                .await?;
+                diesel::delete(legacy_sites::table.find(command.id))
                     .execute(conn)
                     .await?;
                 // A challenge has no site FK; remove only this deleted domain so
                 // an old proof cannot claim a later same-domain registration.
-                diesel::sql_query("DELETE FROM directory_owner_challenges WHERE domain=$1")
-                    .bind::<Text, _>(&command.domain)
+                diesel::delete(owners::table.filter(owners::domain.eq(&command.domain)))
                     .execute(conn)
                     .await?;
                 media_cleanup::retire_keys(conn, &favicon_keys)
                     .await
                     .map_err(|_| Error::Unavailable)?;
-                let removed = diesel::sql_query("DELETE FROM directory_sites WHERE id=$1")
-                    .bind::<SqlUuid, _>(command.id)
+                let removed = diesel::delete(sites::table.find(command.id))
                     .execute(conn)
                     .await?;
                 if removed != 1 {
@@ -269,52 +441,137 @@ impl Database {
     pub async fn moderate_site(&self, s: &AuthenticatedSession, r: Request) -> Result<Site, Error> {
         let c = Command::try_from(r)?;
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move|conn|{
-            gate(conn).await?;
-            authorize(conn,s,true).await?;
-            let domain=diesel::sql_query("SELECT domain FROM directory_sites WHERE id=$1").bind::<SqlUuid,_>(c.id)
-                .get_result::<DomainRow>(conn).await.optional()?.ok_or(Error::Missing)?.domain;
-            let row=locked_site(conn,&domain).await.map_err(owner_error)?;
-            if row.site_id!=c.id {return Err(Error::Missing);}
-            if row.revision!=c.revision {return Err(Error::Conflict);}
-            let edit:SiteEdit=serde_json::from_str(&row.edit).map_err(|_|Error::Unavailable)?;
-            // Joined display strings are lossy: ["a, b"] is not ["a", "b"].
-            // Compare the retained array, preserving NULL for an empty no-op.
-            let old_tags:Vec<String>=if matches!(c.action,Action::Tags(_)) {
-                let snapshot:serde_json::Value=serde_json::from_str(&row.snapshot).map_err(|_|Error::Unavailable)?;
-                serde_json::from_value::<Option<Vec<String>>>(snapshot["details"]["tags"].clone()).map_err(|_|Error::Unavailable)?.unwrap_or_default()
-            }else{Vec::new()};
-            let changes=match &c.action {
-                Action::Hidden(value)=>change("일반 숨김",label(Some(edit.hidden)),label(Some(*value))),
-                Action::ForceHidden(value)=>change("강제 숨김",label(Some(row.force_hidden)),label(Some(*value))),
-                Action::Closed(value)=>change("운영 종료",label(Some(row.closed)),label(Some(*value))),
-                Action::InviteOnly(value)=>change("초대제",label(edit.invite_only),label(*value)),
-                Action::Tags(_)=>{let tags=c.tags.as_ref().ok_or(Error::Invalid)?;change("태그",format!("{}개: {}",old_tags.len(),edit.tags),format!("{}개: {}",tags.len(),tags.join(", ")))},
-                Action::Refresh=>change("수집 요청","이전 상태 유지".into(),"작업 큐에 요청".into()),
-            };
-            // A no-op does not manufacture a revision or audit entry. It still
-            // requires current authority, freshness and matching revision.
-            let unchanged=match &c.action {
-                Action::Tags(_)=>old_tags==*c.tags.as_ref().ok_or(Error::Invalid)?,
-                Action::Refresh=>false,
-                _=>changes.before==changes.after,
-            };
-            if unchanged {return detail(conn,c.id).await;}
-            match c.action {
-                Action::Hidden(value)=>{diesel::sql_query("UPDATE directory_sites SET is_hidden=$2,updated_at=now() WHERE id=$1").bind::<SqlUuid,_>(c.id).bind::<diesel::sql_types::Bool,_>(value).execute(conn).await?;},
-                Action::ForceHidden(value)=>{diesel::sql_query("UPDATE directory_sites SET is_force_hidden=$2,updated_at=now() WHERE id=$1").bind::<SqlUuid,_>(c.id).bind::<diesel::sql_types::Bool,_>(value).execute(conn).await?;},
-                Action::Closed(value)=>{diesel::sql_query("UPDATE directory_sites SET is_closed=$2,updated_at=now() WHERE id=$1").bind::<SqlUuid,_>(c.id).bind::<diesel::sql_types::Bool,_>(value).execute(conn).await?;},
-                Action::InviteOnly(value)=>{diesel::sql_query("UPDATE directory_site_details SET invite_only=$2 WHERE site_id=$1").bind::<SqlUuid,_>(c.id).bind::<diesel::sql_types::Nullable<diesel::sql_types::Bool>,_>(value).execute(conn).await?;},
-                Action::Tags(_)=>{diesel::sql_query("UPDATE directory_site_details SET tags=$2 WHERE site_id=$1").bind::<SqlUuid,_>(c.id).bind::<Array<Text>,_>(c.tags.as_ref().ok_or(Error::Invalid)?).execute(conn).await?;},
-                Action::Refresh=>queue_refresh(conn,c.id).await.map_err(owner_error)?,
-            }
-            let action=if matches!(c.action,Action::Refresh){"admin_refresh"}else{"admin_edit"};
-            diesel::sql_query("INSERT INTO directory_site_edits(id,site_id,actor_id,action,revision,previous,admin_note,admin_change) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb)")
-                .bind::<SqlUuid,_>(Uuid::new_v4()).bind::<SqlUuid,_>(c.id).bind::<SqlUuid,_>(s.member.id).bind::<Text,_>(action).bind::<BigInt,_>(row.revision)
-                .bind::<Text,_>(&row.snapshot).bind::<Text,_>(&c.note).bind::<Text,_>(serde_json::to_string(&changes).map_err(|_|Error::Unavailable)?).execute(conn).await?;
-            diesel::sql_query("UPDATE directory_site_details SET revision=revision+1,updated_at=now() WHERE site_id=$1").bind::<SqlUuid,_>(c.id).execute(conn).await?;
-            detail(conn,c.id).await
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                gate(conn).await?;
+                authorize(conn, s, true).await?;
+                let domain = sites::table
+                    .find(c.id)
+                    .select(sites::domain)
+                    .first::<String>(conn)
+                    .await
+                    .optional()?
+                    .ok_or(Error::Missing)?;
+                let row = locked_site(conn, &domain).await.map_err(owner_error)?;
+                if row.site_id != c.id {
+                    return Err(Error::Missing);
+                }
+                if row.revision != c.revision {
+                    return Err(Error::Conflict);
+                }
+                // Joined display strings are lossy: ["a, b"] is not ["a", "b"].
+                // Compare the retained array, preserving NULL for an empty no-op.
+                let old_tags: Vec<String> = if matches!(c.action, Action::Tags(_)) {
+                    let snapshot = &row.snapshot;
+                    serde_json::from_value::<Option<Vec<String>>>(
+                        snapshot["details"]["tags"].clone(),
+                    )
+                    .map_err(|_| Error::Unavailable)?
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let changes = match &c.action {
+                    Action::Hidden(value) => {
+                        change("일반 숨김", label(Some(row.hidden)), label(Some(*value)))
+                    }
+                    Action::ForceHidden(value) => change(
+                        "강제 숨김",
+                        label(Some(row.force_hidden)),
+                        label(Some(*value)),
+                    ),
+                    Action::Closed(value) => {
+                        change("운영 종료", label(Some(row.closed)), label(Some(*value)))
+                    }
+                    Action::InviteOnly(value) => {
+                        change("초대제", label(row.invite_only), label(*value))
+                    }
+                    Action::Tags(_) => {
+                        let tags = c.tags.as_ref().ok_or(Error::Invalid)?;
+                        change(
+                            "태그",
+                            format!("{}개: {}", old_tags.len(), old_tags.join(", ")),
+                            format!("{}개: {}", tags.len(), tags.join(", ")),
+                        )
+                    }
+                    Action::Refresh => change(
+                        "수집 요청",
+                        "이전 상태 유지".into(),
+                        "작업 큐에 요청".into(),
+                    ),
+                };
+                // A no-op does not manufacture a revision or audit entry. It still
+                // requires current authority, freshness and matching revision.
+                let unchanged = match &c.action {
+                    Action::Tags(_) => old_tags == *c.tags.as_ref().ok_or(Error::Invalid)?,
+                    Action::Refresh => false,
+                    _ => changes.before == changes.after,
+                };
+                if unchanged {
+                    return detail(conn, c.id).await;
+                }
+                match c.action {
+                    Action::Hidden(value) => {
+                        diesel::update(sites::table.find(c.id))
+                            .set((sites::is_hidden.eq(value), sites::updated_at.eq(now)))
+                            .execute(conn)
+                            .await?;
+                    }
+                    Action::ForceHidden(value) => {
+                        diesel::update(sites::table.find(c.id))
+                            .set((sites::is_force_hidden.eq(value), sites::updated_at.eq(now)))
+                            .execute(conn)
+                            .await?;
+                    }
+                    Action::Closed(value) => {
+                        diesel::update(sites::table.find(c.id))
+                            .set((sites::is_closed.eq(value), sites::updated_at.eq(now)))
+                            .execute(conn)
+                            .await?;
+                    }
+                    Action::InviteOnly(value) => {
+                        diesel::update(details::table.find(c.id))
+                            .set(details::invite_only.eq(value))
+                            .execute(conn)
+                            .await?;
+                    }
+                    Action::Tags(_) => {
+                        diesel::update(details::table.find(c.id))
+                            .set(details::tags.eq(c.tags.as_ref().ok_or(Error::Invalid)?))
+                            .execute(conn)
+                            .await?;
+                    }
+                    Action::Refresh => queue_refresh(conn, c.id).await.map_err(owner_error)?,
+                }
+                let action = if matches!(c.action, Action::Refresh) {
+                    "admin_refresh"
+                } else {
+                    "admin_edit"
+                };
+                diesel::insert_into(edits::table)
+                    .values((
+                        edits::id.eq(Uuid::new_v4()),
+                        edits::site_id.eq(c.id),
+                        edits::actor_id.eq(s.member.id),
+                        edits::action.eq(action),
+                        edits::revision.eq(row.revision),
+                        edits::previous.eq(&row.snapshot),
+                        edits::admin_note.eq(&c.note),
+                        edits::admin_change
+                            .eq(serde_json::to_value(&changes).map_err(|_| Error::Unavailable)?),
+                    ))
+                    .execute(conn)
+                    .await?;
+                diesel::update(details::table.find(c.id))
+                    .set((
+                        details::revision.eq(details::revision + 1),
+                        details::updated_at.eq(now),
+                    ))
+                    .execute(conn)
+                    .await?;
+                detail(conn, c.id).await
+            })
+            .await
     }
     pub async fn moderation_site_history(
         &self,
@@ -324,13 +581,38 @@ impl Database {
     ) -> Result<History, Error> {
         policy::page(page)?;
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async move|conn|{
-            authorize(conn,s,false).await?;
-            detail(conn,id).await?;
-            let rows=diesel::sql_query("SELECT jsonb_build_object('id',e.id,'revision',e.revision+1,'actor_name',left(u.display_name,80),'note',e.admin_note,'change',e.admin_change,'created_at',e.created_at)::text AS value FROM directory_site_edits e LEFT JOIN member_users u ON u.id=e.actor_id WHERE e.site_id=$1 AND e.action IN ('admin_edit','admin_refresh') ORDER BY e.revision DESC LIMIT 21 OFFSET $2")
-                .bind::<SqlUuid,_>(id).bind::<BigInt,_>(i64::from(page)*20).load::<JsonRow>(conn).await?;
-            Ok(History{page,has_next:rows.len()>20,events:rows.into_iter().take(20).map(dto::<Event>).collect::<Result<_,_>>()?})
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                authorize(conn, s, false).await?;
+                detail(conn, id).await?;
+                let rows = edits::table
+                    .left_join(users::table.on(users::id.nullable().eq(edits::actor_id)))
+                    .filter(edits::site_id.eq(id))
+                    .filter(edits::action.eq_any(["admin_edit", "admin_refresh"]))
+                    .order(edits::revision.desc())
+                    .limit(21)
+                    .offset(i64::from(page) * 20)
+                    .select((
+                        edits::id,
+                        edits::revision + 1_i64,
+                        left_text(users::display_name, 80).nullable(),
+                        edits::admin_note,
+                        edits::admin_change,
+                        edits::created_at,
+                    ))
+                    .load::<HistoryRow>(conn)
+                    .await?;
+                Ok(History {
+                    page,
+                    has_next: rows.len() > 20,
+                    events: rows
+                        .into_iter()
+                        .take(20)
+                        .map(HistoryRow::into_event)
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .await
     }
 }
 #[cfg(test)]

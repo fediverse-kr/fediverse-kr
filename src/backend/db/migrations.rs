@@ -1,9 +1,5 @@
 use super::{connect, StoreError};
-use diesel::{
-    connection::SimpleConnection,
-    prelude::*,
-    sql_types::{BigInt, Binary, Bool, Text},
-};
+use diesel::{connection::SimpleConnection, prelude::*, sql_types::Bool};
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 use sha2::{Digest, Sha384};
@@ -26,15 +22,33 @@ struct Present {
     #[diesel(sql_type = Bool)]
     present: bool,
 }
-#[derive(QueryableByName)]
+// These tables belong to the migration runners, not the application schema.
+// The legacy table is optional and must never be created during adoption.
+diesel::table! {
+    #[sql_name = "_sqlx_migrations"]
+    legacy_versions (version) {
+        version -> BigInt,
+        checksum -> Binary,
+        success -> Bool,
+    }
+}
+diesel::table! {
+    #[sql_name = "__diesel_schema_migrations"]
+    adopted_versions (version) {
+        version -> VarChar,
+    }
+}
+#[derive(Queryable)]
 struct LegacyMigration {
-    #[diesel(sql_type = BigInt)]
     version: i64,
-    #[diesel(sql_type = Binary)]
     checksum: Vec<u8>,
-    #[diesel(sql_type = Bool)]
     success: bool,
 }
+const SESSION_LIMITS: &str = "SET LOCAL statement_timeout = '60s';
+    SET LOCAL lock_timeout = '60s'; SET LOCAL idle_in_transaction_session_timeout = '60s';";
+const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (
+    version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+const CHECK_LEGACY: &str = "SELECT to_regclass('_sqlx_migrations') IS NOT NULL AS present";
 
 pub(super) async fn run(url: &str) -> Result<(), StoreError> {
     let connection = connect(url).await.map_err(|_| StoreError)?;
@@ -48,26 +62,46 @@ async fn apply(connection: diesel_async::AsyncPgConnection) -> Result<(), StoreE
         conn.transaction::<(), MigrationError, _>(|conn| {
             // One transaction serializes concurrent startup and makes adoption
             // plus all pending migrations atomic. No HTTP/worker starts early.
-            conn.batch_execute("SET LOCAL statement_timeout = '60s'; SET LOCAL lock_timeout = '60s'; SET LOCAL idle_in_transaction_session_timeout = '60s'; SELECT pg_advisory_xact_lock(6810476213301);")?;
-            conn.batch_execute("CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
-            let old = diesel::sql_query("SELECT to_regclass('_sqlx_migrations') IS NOT NULL AS present").get_result::<Present>(conn)?.present;
-            if old {
-                let rows = diesel::sql_query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version").load::<LegacyMigration>(conn)?;
+            conn.batch_execute(SESSION_LIMITS)?;
+            diesel::select(super::pg_advisory_xact_lock(6810476213301_i64)).execute(conn)?;
+            conn.batch_execute(CREATE_HISTORY)?;
+            if diesel::sql_query(CHECK_LEGACY)
+                .get_result::<Present>(conn)?
+                .present
+            {
+                let rows = legacy_versions::table
+                    .order(legacy_versions::version)
+                    .load::<LegacyMigration>(conn)?;
                 for row in rows {
-                    let source = LEGACY.iter().find(|(v,_)| *v == row.version).ok_or("Unknown legacy migration; manual mapping required")?.1;
+                    let source = LEGACY
+                        .iter()
+                        .find(|(v, _)| *v == row.version)
+                        .ok_or("Unknown legacy migration; manual mapping required")?
+                        .1;
                     let lf = std::str::from_utf8(source)?.replace("\r\n", "\n");
                     let crlf = lf.replace('\n', "\r\n");
-                    if !row.success || ![source, lf.as_bytes(), crlf.as_bytes()].iter().any(|bytes| Sha384::digest(bytes).as_slice() == row.checksum) {
-                        return Err("Legacy migration checksum mismatch; database left unchanged".into());
+                    if !row.success
+                        || ![source, lf.as_bytes(), crlf.as_bytes()]
+                            .iter()
+                            .any(|bytes| Sha384::digest(bytes).as_slice() == row.checksum)
+                    {
+                        return Err(
+                            "Legacy migration checksum mismatch; database left unchanged".into(),
+                        );
                     }
-                    diesel::sql_query("INSERT INTO __diesel_schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING")
-                        .bind::<Text,_>(row.version.to_string()).execute(conn)?;
+                    diesel::insert_into(adopted_versions::table)
+                        .values(adopted_versions::version.eq(row.version.to_string()))
+                        .on_conflict_do_nothing()
+                        .execute(conn)?;
                 }
             }
             conn.run_pending_migrations(MIGRATIONS)?;
             Ok(())
-        }).map_err(|_| StoreError)
-    }).await.map_err(|_| StoreError)?
+        })
+        .map_err(|_| StoreError)
+    })
+    .await
+    .map_err(|_| StoreError)?
 }
 
 #[cfg(test)]
@@ -103,7 +137,7 @@ mod tests {
             }
         }
         let present = diesel::sql_query(format!(
-            "SELECT (SELECT count(*) FROM {schema}.__diesel_schema_migrations)=34 AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202611040034') AND to_regclass('{schema}.member_api_logins') IS NOT NULL AND to_regclass('{schema}.member_oauth_clients') IS NOT NULL AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610280033') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='header_key') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='logo_metadata') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610260032') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='hosting_services' AND column_name='operator_region') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610240031') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='development_status') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202609280030') AND to_regclass('{schema}.directory_headers') IS NOT NULL AND to_regclass('{schema}.hosting_services') IS NOT NULL AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='directory_sites' AND column_name='icon_collection_version') AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.member_auth_rate_limits'::regclass AND conname='member_auth_rate_limits_scope_check' AND pg_get_constraintdef(oid) LIKE '%account_age_retry%') AND to_regclass('{schema}.profile_refresh_batches') IS NOT NULL AND to_regclass('{schema}.profile_refresh_jobs') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.moderation_events'::regclass AND conname='moderation_events_action_check' AND pg_get_constraintdef(oid) LIKE '%delete_site%') AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.directory_icons'::regclass AND conname='directory_icons_mime_check' AND pg_get_constraintdef(oid) LIKE '%image/svg+xml%' AND pg_get_constraintdef(oid) LIKE '%image/avif%' AND pg_get_constraintdef(oid) LIKE '%image/bmp%' AND pg_get_constraintdef(oid) LIKE '%image/tiff%') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='directory_icons' AND column_name='collection_version' AND column_default='0') AS present"
+            "SELECT (SELECT count(*) FROM {schema}.__diesel_schema_migrations)=36 AND to_regclass('{schema}.member_dm_logins') IS NOT NULL AND to_regclass('{schema}.directory_alert_outbox') IS NOT NULL AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202611040034') AND to_regclass('{schema}.member_api_logins') IS NOT NULL AND to_regclass('{schema}.member_oauth_clients') IS NOT NULL AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610280033') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='header_key') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='logo_metadata') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610260032') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='hosting_services' AND column_name='operator_region') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202610240031') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='catalog_software_state' AND column_name='development_status') AND EXISTS(SELECT 1 FROM {schema}.__diesel_schema_migrations WHERE version='202609280030') AND to_regclass('{schema}.directory_headers') IS NOT NULL AND to_regclass('{schema}.hosting_services') IS NOT NULL AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='directory_sites' AND column_name='icon_collection_version') AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.member_auth_rate_limits'::regclass AND conname='member_auth_rate_limits_scope_check' AND pg_get_constraintdef(oid) LIKE '%account_age_retry%') AND to_regclass('{schema}.profile_refresh_batches') IS NOT NULL AND to_regclass('{schema}.profile_refresh_jobs') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.moderation_events'::regclass AND conname='moderation_events_action_check' AND pg_get_constraintdef(oid) LIKE '%delete_site%') AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='{schema}.directory_icons'::regclass AND conname='directory_icons_mime_check' AND pg_get_constraintdef(oid) LIKE '%image/svg+xml%' AND pg_get_constraintdef(oid) LIKE '%image/avif%' AND pg_get_constraintdef(oid) LIKE '%image/bmp%' AND pg_get_constraintdef(oid) LIKE '%image/tiff%') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='directory_icons' AND column_name='collection_version' AND column_default='0') AS present"
         ))
         .get_result::<Present>(&mut admin)
         .await

@@ -90,22 +90,23 @@ fn LoginMethods(
                 select {id:"login-method-select",aria_label:"로그인 방법",value:selected().to_string(),disabled:pending()||!ready,
                     onchange:move |event| {
                         if let Ok(index)=event.value().parse::<usize>() {
-                            if index<3 {selected.set(index);}
+                            if index<4 {selected.set(index);}
                         }
                     },
                     option {value:"0","연합 인증으로 로그인"}
                     option {value:"1","ID로 로그인"}
                     option {value:"2","API로 로그인하기"}
+                    option {value:"3","개인 메시지로 로그인"}
                 }
             }
-            div {class:"login-tabs",role:"tablist",aria_label:"로그인 방법",
-                for (index,label) in ["연합 인증으로 로그인","ID로 로그인","API로 로그인하기"].into_iter().enumerate() {
+            div {class:"login-tabs",style:"grid-template-columns:repeat(4,minmax(0,1fr));",role:"tablist",aria_label:"로그인 방법",
+                for (index,label) in ["연합 인증으로 로그인","ID로 로그인","API로 로그인하기","개인 메시지로 로그인"].into_iter().enumerate() {
                     button {id:"login-tab-{index}",r#type:"button",role:"tab",
                         aria_selected:selected()==index,aria_controls:"login-panel-{index}",
                         tabindex:if selected()==index{0}else{-1},disabled:pending()||!ready,
                         onclick:move |_|selected.set(index),
                         onkeydown:move |event|{
-                            let next=match event.key(){Key::ArrowRight=>Some((index+1)%3),Key::ArrowLeft=>Some((index+2)%3),Key::Home=>Some(0),Key::End=>Some(2),_=>None};
+                            let next=match event.key(){Key::ArrowRight=>Some((index+1)%4),Key::ArrowLeft=>Some((index+3)%4),Key::Home=>Some(0),Key::End=>Some(3),_=>None};
                             if let Some(next)=next {event.prevent_default();selected.set(next);spawn(async move{let _=document::eval(&format!("document.getElementById('login-tab-{next}').focus();")).await;});}
                         },
                         "{label}"
@@ -128,6 +129,9 @@ fn LoginMethods(
             }
             div {id:"login-panel-2",role:"tabpanel",aria_labelledby:"login-tab-2",hidden:selected()!=2,class:"login-panel",
                 super::api_login::ApiLoginForm {initial_server:server_hint(),pending}
+            }
+            div {id:"login-panel-3",role:"tabpanel",aria_labelledby:"login-tab-3",hidden:selected()!=3,class:"login-panel",
+                super::dm_login::DmLoginForm {pending,on_logged_in:on_verified}
             }
         }
     }
@@ -611,7 +615,7 @@ fn CredentialForm(
 }
 
 #[component]
-fn FormMessage(text: String, #[props(default)] error: bool) -> Element {
+pub(super) fn FormMessage(text: String, #[props(default)] error: bool) -> Element {
     rsx! {
         if !text.is_empty() {
             p {

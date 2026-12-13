@@ -23,7 +23,7 @@ pub fn Home() -> Element {
                     }
                     p {
                         class: "mt-8 max-w-md text-pretty text-base leading-7 text-slate-500 sm:text-lg",
-                        "fediverse.kr에서 연합우주에 대해 알아보세요."
+                        "연합우주(페디버스)에서는 내 친구가 다른 사이트에 가입했어도 소통할 수 있어요."
                     }
                 }
 

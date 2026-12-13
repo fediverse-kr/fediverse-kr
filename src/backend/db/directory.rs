@@ -2,33 +2,78 @@ use super::{
     schema::{
         directory_headers as headers, directory_health_checks as health, directory_icons as icons,
         directory_jobs as jobs, directory_observations as observations, directory_sites as sites,
+        maintenance_schedule as schedule,
     },
     Database, StoreError,
 };
 use crate::backend::directory::{canonical_domain, CrawlJob, Observation};
 use diesel::{
-    dsl::now,
+    dsl::{case_when, exists, not, now},
+    pg::expression::extensions::IntervalDsl,
     prelude::*,
-    sql_types::{Bool, Text, Uuid as SqlUuid},
+    sql_types::Text,
+    sql_types::Timestamptz,
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
+use super::{date_bin, gen_random_uuid, pg_try_advisory_xact_lock};
+
+async fn take_slot(
+    conn: &mut AsyncPgConnection,
+    name: &str,
+    slot: i64,
+) -> diesel::QueryResult<bool> {
+    use diesel::{query_dsl::methods::FilterDsl, upsert::excluded};
+    Ok(diesel::insert_into(schedule::table)
+        .values((schedule::name.eq(name), schedule::last_slot.eq(slot)))
+        .on_conflict(schedule::name)
+        .do_update()
+        .set(schedule::last_slot.eq(excluded(schedule::last_slot)))
+        .filter(schedule::last_slot.lt(excluded(schedule::last_slot)))
+        .execute(conn)
+        .await?
+        == 1)
+}
+
+async fn cleanup_directory(conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
+    use super::schema::directory_owner_challenges as owners;
+    let old = diesel::alias!(owners as expired_owners);
+    let ids = old
+        .filter(old.field(owners::expires_at).le(now))
+        .order(old.field(owners::expires_at))
+        .limit(1000)
+        .select(old.field(owners::id));
+    diesel::delete(owners::table.filter(owners::id.eq_any(ids)))
+        .execute(conn)
+        .await?;
+    super::members::cleanup_expired(conn).await?;
+    let cutoff = now.into_sql::<Timestamptz>() - 30.days();
+    let old = diesel::alias!(health as expired_health);
+    let ids = old
+        .filter(old.field(health::checked_at).lt(cutoff))
+        .order(old.field(health::checked_at))
+        .limit(10000)
+        .select(old.field(health::job_id));
+    diesel::delete(health::table.filter(health::job_id.eq_any(ids)))
+        .execute(conn)
+        .await?;
+    let old = diesel::alias!(jobs as expired_jobs);
+    let ids = old
+        .filter(old.field(jobs::scheduled_at).lt(cutoff))
+        .filter(old.field(jobs::state).ne("running"))
+        .order(old.field(jobs::scheduled_at))
+        .limit(10000)
+        .select(old.field(jobs::id));
+    diesel::delete(jobs::table.filter(jobs::id.eq_any(ids)))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "directory/image_tests.rs"]
 mod image_tests;
-
-#[derive(QueryableByName)]
-struct Claimed {
-    #[diesel(sql_type=SqlUuid)]
-    id: Uuid,
-    #[diesel(sql_type=SqlUuid)]
-    site_id: Uuid,
-    #[diesel(sql_type=Text)]
-    domain: String,
-    #[diesel(sql_type=Bool)]
-    needs_icon: bool,
-}
 
 fn header_quality(mime: &str, bytes: &[u8]) -> Option<u64> {
     if bytes.len() > crate::backend::crawler::ICON_LIMIT
@@ -233,6 +278,51 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+    async fn unreachable_sites_recheck_after_five_minutes_then_resume_half_hour_slots() {
+        let db = fixtures::database().await;
+        let site = db
+            .add_site(&format!("ping-{}.example.org", Uuid::new_v4().simple()))
+            .await
+            .unwrap();
+        let mut conn = db.pool.get().await.unwrap();
+        db.enqueue_sites().await.unwrap();
+        let first = db.claim_site().await.unwrap().unwrap();
+        assert_eq!(first.site_id, site);
+        let mut result = Observation::failed("unreachable");
+        assert!(db.finish_site(&first, &result).await.unwrap());
+        // Simulate a different five-minute slot without relying on wall-clock alignment.
+        diesel::update(jobs::table.find(first.id))
+            .set(jobs::scheduled_at.eq(Utc::now() - Duration::minutes(6)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        for (age, expected) in [(290, 0), (301, 1), (301, 0)] {
+            diesel::update(observations::table.find(site))
+                .set(observations::checked_at.eq(Utc::now() - Duration::seconds(age)))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.enqueue_sites().await.unwrap(),
+                expected,
+                "sample age {age}s"
+            );
+        }
+        let retry = db.claim_site().await.unwrap().unwrap();
+        assert_eq!(retry.site_id, site);
+        result.alive = true;
+        result.health_error = None;
+        result.checked_at = Utc::now();
+        assert!(db.finish_site(&retry, &result).await.unwrap());
+        assert_eq!(db.enqueue_sites().await.unwrap(), 0);
+        diesel::delete(sites::table.find(site))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
     async fn postgres_queue_leases_fencing_editorial_isolation_and_maintenance() {
         let db = fixtures::database().await;
         let domain = format!("crawl-{}.example.com", Uuid::new_v4().simple());
@@ -382,7 +472,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        diesel::sql_query("UPDATE maintenance_schedule SET last_slot=-1")
+        diesel::update(schedule::table)
+            .set(schedule::last_slot.eq(-1_i64))
             .execute(&mut conn)
             .await
             .unwrap();
@@ -401,7 +492,8 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
-        diesel::sql_query("UPDATE maintenance_schedule SET last_slot=-1")
+        diesel::update(schedule::table)
+            .set(schedule::last_slot.eq(-1_i64))
             .execute(&mut conn)
             .await
             .unwrap();
@@ -455,11 +547,14 @@ mod tests {
         ) -> Uuid {
             let id = Uuid::new_v4();
             let mut conn = db.pool.get().await.unwrap();
-            diesel::sql_query("INSERT INTO directory_jobs(id,site_id,scheduled_at,owner_requested) VALUES($1,$2,now()-interval '10 years'+($4::integer * interval '1 second'),$3)")
-                .bind::<SqlUuid,_>(id)
-                .bind::<SqlUuid,_>(site)
-                .bind::<Bool,_>(owner_requested)
-                .bind::<diesel::sql_types::Integer,_>(schedule_offset)
+            diesel::insert_into(jobs::table)
+                .values((
+                    jobs::id.eq(id),
+                    jobs::site_id.eq(site),
+                    jobs::owner_requested.eq(owner_requested),
+                    jobs::scheduled_at
+                        .eq(now.into_sql::<Timestamptz>() - 10.years() + schedule_offset.seconds()),
+                ))
                 .execute(&mut conn)
                 .await
                 .unwrap();
@@ -492,21 +587,40 @@ mod tests {
         let absent_key = format!("favicons/{absent_domain}.ico");
         let wrong_key = format!("avatars/{wrong_domain}.ico");
         let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query("INSERT INTO legacy_sites(id,domain,is_force_hidden,favicon_key,inserted_at,updated_at) VALUES($1,$2,false,$3,now(),now()),($4,$5,false,NULL,now(),now()),($6,$7,false,$8,now(),now()),($9,$10,false,$11,now(),now())")
-            .bind::<SqlUuid,_>(valid).bind::<Text,_>(&valid_domain).bind::<Text,_>(&favicon)
-            .bind::<SqlUuid,_>(missing).bind::<Text,_>(&missing_domain)
-            .bind::<SqlUuid,_>(absent).bind::<Text,_>(&absent_domain).bind::<Text,_>(&absent_key)
-            .bind::<SqlUuid,_>(wrong).bind::<Text,_>(&wrong_domain).bind::<Text,_>(&wrong_key)
-            .execute(&mut conn).await.unwrap();
-        diesel::sql_query(
-            "INSERT INTO stored_files(object_key,sha256,byte_count) VALUES($1,$2,1),($3,$2,1)",
-        )
-        .bind::<Text, _>(&favicon)
-        .bind::<Text, _>(&"a".repeat(64))
-        .bind::<Text, _>(&wrong_key)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+        use super::super::schema::{legacy_sites as legacy, stored_files as files};
+        let rows = [
+            (valid, &valid_domain, Some(&favicon)),
+            (missing, &missing_domain, None),
+            (absent, &absent_domain, Some(&absent_key)),
+            (wrong, &wrong_domain, Some(&wrong_key)),
+        ]
+        .map(|(id, domain, key)| {
+            (
+                legacy::id.eq(id),
+                legacy::domain.eq(domain),
+                legacy::is_force_hidden.eq(false),
+                legacy::favicon_key.eq(key),
+                legacy::inserted_at.eq(now),
+                legacy::updated_at.eq(now),
+            )
+        });
+        diesel::insert_into(legacy::table)
+            .values(&rows[..])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let objects = [&favicon, &wrong_key].map(|key| {
+            (
+                files::object_key.eq(key),
+                files::sha256.eq("a".repeat(64)),
+                files::byte_count.eq(1_i64),
+            )
+        });
+        diesel::insert_into(files::table)
+            .values(&objects[..])
+            .execute(&mut conn)
+            .await
+            .unwrap();
         drop(conn);
 
         let automatic = queue(&db, valid, false, 0).await;
@@ -528,8 +642,7 @@ mod tests {
         }
 
         let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query("DELETE FROM legacy_sites WHERE id=ANY($1)")
-            .bind::<diesel::sql_types::Array<SqlUuid>, _>(vec![valid, missing, absent, wrong])
+        diesel::delete(legacy::table.filter(legacy::id.eq_any([valid, missing, absent, wrong])))
             .execute(&mut conn)
             .await
             .unwrap();
@@ -537,8 +650,7 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
-        diesel::sql_query("DELETE FROM stored_files WHERE object_key=ANY($1)")
-            .bind::<diesel::sql_types::Array<Text>, _>(vec![favicon, wrong_key])
+        diesel::delete(files::table.filter(files::object_key.eq_any([favicon, wrong_key])))
             .execute(&mut conn)
             .await
             .unwrap();
@@ -547,14 +659,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
     async fn crawler_icon_collection_policy_refreshes_once_without_erasing_old_bytes() {
-        #[derive(QueryableByName)]
-        struct StoredIcon {
-            #[diesel(sql_type = diesel::sql_types::Binary)]
-            bytes: Vec<u8>,
-            #[diesel(sql_type = diesel::sql_types::SmallInt)]
-            collection_version: i16,
-        }
-
         let db = fixtures::database().await;
         let domain = format!("icon-policy-{}.example.org", Uuid::new_v4().simple());
         let site = db.add_site(&domain).await.unwrap();
@@ -577,25 +681,24 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(
-            diesel::sql_query(
-                "SELECT bytes,collection_version FROM directory_icons WHERE site_id=$1",
-            )
-            .bind::<SqlUuid, _>(site)
-            .get_result::<StoredIcon>(&mut conn)
-            .await
-            .map(|icon| (icon.bytes, icon.collection_version))
-            .unwrap(),
+            icons::table
+                .find(site)
+                .select((icons::bytes, icons::collection_version))
+                .first::<(Vec<u8>, i16)>(&mut conn)
+                .await
+                .unwrap(),
             (b"old".to_vec(), 0)
         );
         let second_job = Uuid::new_v4();
-        diesel::sql_query(
-            "INSERT INTO directory_jobs(id,site_id,scheduled_at) VALUES($1,$2,now()-interval '1 second')",
-        )
-        .bind::<SqlUuid, _>(second_job)
-        .bind::<SqlUuid, _>(site)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+        diesel::insert_into(jobs::table)
+            .values((
+                jobs::id.eq(second_job),
+                jobs::site_id.eq(site),
+                jobs::scheduled_at.eq(now.into_sql::<Timestamptz>() - 1.seconds()),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let second = db.claim_site().await.unwrap().unwrap();
         assert_eq!(second.id, second_job);
         assert!(second.needs_icon);
@@ -625,23 +728,124 @@ impl Database {
     }
     pub async fn enqueue_sites(&self) -> Result<usize, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        // Queue primitives are PG-specific infrastructure, not domain queries.
-        // Only the current half-hour is scheduled after downtime (no catch-up storm).
-        Ok(diesel::sql_query("INSERT INTO directory_jobs (id,site_id,scheduled_at) SELECT gen_random_uuid(),s.id,to_timestamp(floor(extract(epoch FROM now())/1800)*1800) FROM directory_sites s WHERE NOT s.is_closed AND NOT EXISTS (SELECT 1 FROM directory_jobs j WHERE j.site_id=s.id AND j.scheduled_at=to_timestamp(floor(extract(epoch FROM now())/1800)*1800)) ORDER BY s.id LIMIT 1000 ON CONFLICT (site_id,scheduled_at) DO NOTHING")
-            .execute(&mut conn).await?)
+        // The database clock controls both the cooldown and the unique time slot.
+        // A successful retry also fills its normal half-hour slot.
+        let stamp = now.into_sql::<Timestamptz>();
+        let slot = case_when(
+            observations::is_alive.nullable().eq(false),
+            date_bin(
+                5.minutes(),
+                stamp,
+                chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            ),
+        )
+        .otherwise(date_bin(
+            30.minutes(),
+            stamp,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        ));
+        let already_scheduled = jobs::table
+            .filter(jobs::site_id.eq(sites::id))
+            .filter(jobs::owner_requested.eq(false))
+            .filter(jobs::scheduled_at.ge(slot.clone()));
+        let active = jobs::table
+            .filter(jobs::site_id.eq(sites::id))
+            .filter(jobs::state.eq_any(["pending", "running"]));
+        let due = sites::table
+            .left_join(observations::table.on(observations::site_id.eq(sites::id)))
+            .filter(sites::is_closed.eq(false))
+            .filter(
+                observations::is_alive
+                    .nullable()
+                    .is_distinct_from(false)
+                    .or(observations::checked_at
+                        .nullable()
+                        .le((stamp - 5.minutes()).nullable())),
+            )
+            .filter(not(exists(already_scheduled)))
+            .filter(not(exists(active)))
+            .order(sites::id)
+            .limit(1000)
+            .select((gen_random_uuid(), sites::id, slot));
+        Ok(diesel::insert_into(jobs::table)
+            .values(due)
+            .into_columns((jobs::id, jobs::site_id, jobs::scheduled_at))
+            .on_conflict((jobs::site_id, jobs::scheduled_at))
+            .do_nothing()
+            .execute(&mut conn)
+            .await?)
     }
     pub async fn claim_site(&self) -> Result<Option<CrawlJob>, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
         let token = Uuid::new_v4();
-        (&mut *conn).transaction(async move |conn| {
-            // Reclaim expired process leases, not failed HTTP checks. A remote
-            // failure is completed normally and sampled again in the next period.
-            diesel::sql_query("UPDATE directory_jobs SET state=CASE WHEN attempts>=3 THEN 'dead' ELSE 'pending' END,lease_token=NULL,lease_until=NULL,last_error='worker_lease_expired' WHERE state='running' AND lease_until<=now()")
-                .execute(conn).await?;
-            let row=diesel::sql_query("WITH candidate AS (SELECT j.id,s.domain,(j.owner_requested OR s.icon_collection_version<2) AS needs_icon FROM directory_jobs j JOIN directory_sites s ON s.id=j.site_id WHERE j.state='pending' AND j.attempts<3 AND j.scheduled_at<=now() AND (NOT s.is_closed OR j.owner_requested) AND NOT EXISTS (SELECT 1 FROM directory_jobs running WHERE running.site_id=s.id AND running.state='running') ORDER BY j.scheduled_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED) UPDATE directory_jobs j SET state='running',attempts=j.attempts+1,lease_token=$1,lease_until=now()+interval '120 seconds' FROM candidate c WHERE j.id=c.id RETURNING j.id,j.site_id,c.domain,c.needs_icon")
-                .bind::<SqlUuid,_>(token).get_result::<Claimed>(conn).await.optional()?;
-            Ok(row.map(|r|CrawlJob {id:r.id,site_id:r.site_id,domain:r.domain,lease_token:token,needs_icon:r.needs_icon}))
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                // Reclaim expired process leases, not failed HTTP checks. A remote
+                // failure is completed normally and sampled again in the next period.
+                diesel::update(
+                    jobs::table
+                        .filter(jobs::state.eq("running"))
+                        .filter(jobs::lease_until.le(now)),
+                )
+                .set((
+                    jobs::state.eq(case_when(jobs::attempts.ge(3), "dead".into_sql::<Text>())
+                        .otherwise("pending")),
+                    jobs::lease_token.eq(None::<Uuid>),
+                    jobs::lease_until.eq(None::<chrono::DateTime<chrono::Utc>>),
+                    jobs::last_error.eq("worker_lease_expired"),
+                ))
+                .execute(conn)
+                .await?;
+                // Lock only the job, not the parent site. A concurrent owner edit must
+                // neither block a claim nor make SKIP LOCKED skip a runnable job.
+                let (candidate, running) = diesel::alias!(jobs as candidate, jobs as running);
+                let site_id = candidate.field(jobs::site_id);
+                let eligible = sites::table.filter(sites::id.eq(site_id)).filter(
+                    sites::is_closed
+                        .eq(false)
+                        .or(candidate.field(jobs::owner_requested)),
+                );
+                let busy = running
+                    .filter(running.field(jobs::site_id).eq(site_id))
+                    .filter(running.field(jobs::state).eq("running"));
+                let ready = candidate
+                    .filter(candidate.field(jobs::state).eq("pending"))
+                    .filter(candidate.field(jobs::attempts).lt(3))
+                    .filter(candidate.field(jobs::scheduled_at).le(now))
+                    .filter(exists(eligible))
+                    .filter(not(exists(busy)))
+                    .order(candidate.fields((jobs::scheduled_at, jobs::id)))
+                    .select(candidate.field(jobs::id))
+                    .for_update()
+                    .skip_locked()
+                    .single_value();
+                // Keep site metadata and lease acquisition in one statement snapshot.
+                let site = sites::table.filter(sites::id.eq(jobs::site_id));
+                let domain = site.select(sites::domain).single_value().assume_not_null();
+                let needs_icon = jobs::owner_requested.or(exists(
+                    site.filter(sites::icon_collection_version.lt(2_i16)),
+                ));
+                let claim = diesel::update(jobs::table.filter(jobs::id.nullable().eq(ready)))
+                    .set((
+                        jobs::state.eq("running"),
+                        jobs::attempts.eq(jobs::attempts + 1),
+                        jobs::lease_token.eq(token),
+                        jobs::lease_until
+                            .eq((now.into_sql::<Timestamptz>() + 2.minutes()).nullable()),
+                    ))
+                    .returning((jobs::id, jobs::site_id, domain, needs_icon))
+                    .get_result::<(Uuid, Uuid, String, bool)>(conn)
+                    .await
+                    .optional()?;
+                Ok(claim.map(|(id, site_id, domain, needs_icon)| CrawlJob {
+                    id,
+                    site_id,
+                    domain,
+                    lease_token: token,
+                    needs_icon,
+                }))
+            })
+            .await
     }
     /// Lease token and deadline fence late results from a previous worker.
     pub async fn finish_site(
@@ -721,20 +925,12 @@ impl Database {
     pub async fn maintain_directory(&self) -> Result<(), StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
         (&mut *conn).transaction(async move |conn| {
-            #[derive(QueryableByName)] struct Acquired {#[diesel(sql_type=Bool)] acquired:bool}
-            let acquired=diesel::sql_query("SELECT pg_try_advisory_xact_lock(6810476213302) AS acquired").get_result::<Acquired>(conn).await?.acquired;
+            let (acquired, stamp)=diesel::select((pg_try_advisory_xact_lock(6810476213302_i64),now.into_sql::<Timestamptz>()))
+                .get_result::<(bool,chrono::DateTime<chrono::Utc>)>(conn).await?;
             if !acquired {return Ok(());}
-            let cleanup=diesel::sql_query("INSERT INTO maintenance_schedule (name,last_slot) VALUES ('cleanup',floor(extract(epoch FROM now())/3600)::bigint) ON CONFLICT(name) DO UPDATE SET last_slot=EXCLUDED.last_slot WHERE maintenance_schedule.last_slot<EXCLUDED.last_slot").execute(conn).await?;
-            if cleanup==1 {
-                diesel::sql_query("DELETE FROM directory_owner_challenges WHERE id IN (SELECT id FROM directory_owner_challenges WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000)").execute(conn).await?;
-                diesel::sql_query("DELETE FROM member_auth_rate_limits WHERE (scope,key_hash) IN (SELECT scope,key_hash FROM member_auth_rate_limits WHERE resets_at<=now() ORDER BY resets_at LIMIT 1000)").execute(conn).await?;
-                diesel::sql_query("DELETE FROM member_link_challenges WHERE id IN (SELECT id FROM member_link_challenges WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000)").execute(conn).await?;
-                diesel::sql_query("DELETE FROM member_sessions WHERE id IN (SELECT id FROM member_sessions WHERE expires_at<=now() ORDER BY expires_at LIMIT 1000)").execute(conn).await?;
-                diesel::sql_query("DELETE FROM directory_health_checks WHERE job_id IN (SELECT job_id FROM directory_health_checks WHERE checked_at<now()-interval '30 days' ORDER BY checked_at LIMIT 10000)").execute(conn).await?;
-                diesel::sql_query("DELETE FROM directory_jobs WHERE id IN (SELECT id FROM directory_jobs WHERE scheduled_at<now()-interval '30 days' AND state<>'running' ORDER BY scheduled_at LIMIT 10000)").execute(conn).await?;
-            }
-            let averages=diesel::sql_query("INSERT INTO maintenance_schedule (name,last_slot) VALUES ('averages',floor((extract(epoch FROM now())-900)/21600)::bigint) ON CONFLICT(name) DO UPDATE SET last_slot=EXCLUDED.last_slot WHERE maintenance_schedule.last_slot<EXCLUDED.last_slot").execute(conn).await?;
-            if averages==1 {
+            let epoch=stamp.timestamp();
+            if take_slot(conn,"cleanup",epoch.div_euclid(3600)).await? {cleanup_directory(conn).await?;}
+            if take_slot(conn,"averages",(epoch-900).div_euclid(21600)).await? {
                 // Same minimum 20 live samples and rounded 10% trim as Phoenix.
                 // Every observation is updated, clearing stale averages as well.
                 diesel::sql_query("WITH ranked AS (SELECT site_id,response_time_ms,row_number() OVER(PARTITION BY site_id ORDER BY response_time_ms) AS rank,count(*) OVER(PARTITION BY site_id) AS n FROM directory_health_checks WHERE is_alive AND response_time_ms IS NOT NULL AND checked_at>=now()-interval '7 days'), means AS (SELECT site_id,round(avg(response_time_ms))::integer AS value FROM ranked WHERE n>=20 AND rank>greatest(1,round(n*0.1)) AND rank<=n-greatest(1,round(n*0.1)) GROUP BY site_id) UPDATE directory_observations o SET avg_response_time_7d=(SELECT value FROM means WHERE means.site_id=o.site_id)").execute(conn).await?;

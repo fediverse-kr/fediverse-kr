@@ -81,18 +81,33 @@ pub fn query(value: &str) -> Result<String, Error> {
     }
     Ok(value.to_owned())
 }
-pub fn filter(value: &str) -> Result<&str, Error> {
+pub enum Visibility {
+    All,
+    Visible,
+    Hidden,
+    ForceHidden,
+    Closed,
+}
+pub fn filter(value: &str) -> Result<Visibility, Error> {
     match value {
-        "all" | "visible" | "hidden" | "force_hidden" | "closed" => Ok(value),
+        "all" => Ok(Visibility::All),
+        "visible" => Ok(Visibility::Visible),
+        "hidden" => Ok(Visibility::Hidden),
+        "force_hidden" => Ok(Visibility::ForceHidden),
+        "closed" => Ok(Visibility::Closed),
         _ => Err(Error::Invalid),
     }
 }
-// Only these fixed expressions can enter SQL; never interpolate user input.
-pub fn order(value: &str) -> Result<&'static str, Error> {
+pub enum Order {
+    Domain,
+    Recent,
+    Users,
+}
+pub fn order(value: &str) -> Result<Order, Error> {
     match value {
-        "domain" => Ok("s.domain,s.id"),
-        "recent" => Ok("s.created_at DESC,s.id DESC"),
-        "users" => Ok("o.user_count DESC NULLS LAST,s.domain,s.id"),
+        "domain" => Ok(Order::Domain),
+        "recent" => Ok(Order::Recent),
+        "users" => Ok(Order::Users),
         _ => Err(Error::Invalid),
     }
 }

@@ -1,6 +1,12 @@
 //! Public projection is an allowlist, not serialization of a storage row.
 //! Visibility is enforced for lists, direct URLs, and aggregate counts here.
-use super::{Database, StoreError};
+use super::{
+    left_text,
+    schema::{
+        catalog_categories as kinds, directory_observations as obs, directory_sites as sites,
+    },
+    Database, StoreError,
+};
 use crate::directory::search::ServerQuery;
 use crate::directory::{
     rich_text::render_description, web_link, Catalog, Category, PublicSite, SitePage, Software,
@@ -17,44 +23,50 @@ mod health;
 mod icons;
 mod search;
 
-#[derive(QueryableByName)]
+#[derive(Queryable)]
 struct CategoryRow {
-    #[diesel(sql_type=Text)]
     name: String,
-    #[diesel(sql_type=Text)]
     label: String,
-    #[diesel(sql_type=Text)]
     emoji: String,
 }
-#[derive(QueryableByName)]
+async fn category_rows(
+    conn: &mut diesel_async::AsyncPgConnection,
+    names: Option<&[String]>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<CategoryRow>, StoreError> {
+    let emoji = diesel::dsl::case_when(kinds::emoji.is_not_null(), kinds::emoji.assume_not_null())
+        .otherwise("");
+    let mut q = kinds::table
+        .select((
+            kinds::name,
+            left_text(kinds::label, 200),
+            left_text(emoji, 32),
+        ))
+        .order((kinds::display_order, kinds::name))
+        .limit(limit)
+        .offset(offset)
+        .into_boxed();
+    if let Some(names) = names {
+        q = q.filter(kinds::name.eq_any(names));
+    }
+    Ok(q.load(conn).await?)
+}
+#[derive(Queryable)]
 struct SoftwareRow {
-    #[diesel(sql_type=Bool)]
     logo_available: bool,
-    #[diesel(sql_type=Bool)]
     header_available: bool,
-    #[diesel(sql_type=BigInt)]
     revision: i64,
-    #[diesel(sql_type=Nullable<Text>)]
     logo_metadata: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
     header_metadata: Option<String>,
-    #[diesel(sql_type=Text)]
     name: String,
-    #[diesel(sql_type=Text)]
     display_name: String,
-    #[diesel(sql_type=Nullable<Text>)]
     family: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
     development_status: Option<String>,
-    #[diesel(sql_type=Text)]
     description: String,
-    #[diesel(sql_type=Array<Text>)]
     categories: Vec<String>,
-    #[diesel(sql_type=Array<Text>)]
     features: Vec<String>,
-    #[diesel(sql_type=Nullable<Text>)]
     website_url: Option<String>,
-    #[diesel(sql_type=Nullable<Text>)]
     tech_stack: Option<String>,
 }
 #[derive(QueryableByName)]
@@ -169,7 +181,7 @@ impl From<SoftwareRow> for Software {
             header,
             name: r.name,
             display_name: r.display_name,
-            family: r.family,
+            family: r.family.filter(|family| !family.is_empty()),
             development_status: r
                 .development_status
                 .and_then(|value| serde_json::from_value(serde_json::Value::String(value)).ok()),
@@ -182,18 +194,6 @@ impl From<SoftwareRow> for Software {
         }
     }
 }
-const SOFTWARE_SELECT: &str = "SELECT EXISTS(SELECT 1 FROM stored_files f WHERE f.object_key=catalog_software.logo_key AND (catalog_software.logo_key LIKE 'software-logos/%' OR catalog_software.logo_key LIKE 'software/%')) AS logo_available,
-            EXISTS(SELECT 1 FROM catalog_software_state t JOIN stored_files f ON f.object_key=t.header_key WHERE t.software_id=catalog_software.id AND t.header_key LIKE 'software-headers/%') AS header_available,
-            coalesce((SELECT revision FROM catalog_software_state t WHERE t.software_id=catalog_software.id),0) AS revision,
-            (SELECT left(logo_metadata::text,16384) FROM catalog_software_state t WHERE t.software_id=catalog_software.id) AS logo_metadata,
-            (SELECT left(header_metadata::text,16384) FROM catalog_software_state t WHERE t.software_id=catalog_software.id) AS header_metadata,
-            name,left(display_name,200) AS display_name,left(coalesce(description,''),4000) AS description,
-            NULLIF(left(family,128),'') AS family,
-            (SELECT development_status FROM catalog_software_state t WHERE t.software_id=catalog_software.id) AS development_status,
-            ARRAY(SELECT left(v,128) FROM unnest(CASE WHEN cardinality(categories)>0 THEN categories ELSE ARRAY[category_tag] END) v WHERE v IS NOT NULL LIMIT 32) AS categories,
-            ARRAY(SELECT left(v,300) FROM unnest(features) v WHERE v IS NOT NULL LIMIT 32) AS features,
-            left(website_url,2048) AS website_url,left(tech_stack,1000) AS tech_stack
-            FROM catalog_software";
 
 impl Database {
     pub async fn public_software(&self, name: &str) -> Result<SoftwareInfo, StoreError> {
@@ -201,19 +201,24 @@ impl Database {
             return Err(StoreError);
         }
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        let software = diesel::sql_query(format!("{SOFTWARE_SELECT} WHERE name=$1"))
-            .bind::<Text, _>(name)
-            .get_result::<SoftwareRow>(&mut conn)
-            .await
-            .optional()?
-            .map(Software::from);
+        let software = catalog::software_rows(
+            &mut conn,
+            catalog::software_query()
+                .filter(super::schema::catalog_software::name.eq(name))
+                .limit(1),
+        )
+        .await?
+        .pop()
+        .map(Software::from);
         let names = software
             .as_ref()
             .map(|s| s.categories.clone())
             .unwrap_or_default();
-        let categories = diesel::sql_query("SELECT name,left(label,200) AS label,left(coalesce(emoji,''),32) AS emoji FROM catalog_categories WHERE name=ANY($1) ORDER BY display_order,name")
-            .bind::<Array<Text>,_>(names).load::<CategoryRow>(&mut conn).await?
-            .into_iter().map(|r|Category{name:r.name,label:r.label,emoji:r.emoji}).collect();
+        let categories = category_rows(&mut conn, Some(&names), names.len() as i64, 0)
+            .await?
+            .into_iter()
+            .map(Category::from)
+            .collect();
         Ok(SoftwareInfo {
             preview: false,
             software,
@@ -223,23 +228,16 @@ impl Database {
 
     pub async fn public_catalog(&self) -> Result<Catalog, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        let categories:Vec<CategoryRow> = diesel::sql_query("SELECT name,left(label,200) AS label,left(coalesce(emoji,''),32) AS emoji FROM catalog_categories ORDER BY display_order,name LIMIT 201").load(&mut conn).await?;
-        let software: Vec<SoftwareRow> = diesel::sql_query(format!(
-            "{SOFTWARE_SELECT} ORDER BY display_order,lower(display_name),name LIMIT 501"
-        ))
-        .load(&mut conn)
-        .await?;
+        let categories = category_rows(&mut conn, None, 201, 0).await?;
+        let software =
+            catalog::software_rows(&mut conn, catalog::software_query().limit(501)).await?;
         Ok(Catalog {
             preview: false,
             truncated: categories.len() > 200 || software.len() > 500,
             categories: categories
                 .into_iter()
                 .take(200)
-                .map(|r| Category {
-                    name: r.name,
-                    label: r.label,
-                    emoji: r.emoji,
-                })
+                .map(Category::from)
                 .collect(),
             software: software.into_iter().take(500).map(Software::from).collect(),
         })
@@ -269,31 +267,35 @@ impl Database {
             .transpose()?)
     }
     pub async fn public_statistics(&self) -> Result<Statistics, StoreError> {
-        #[derive(QueryableByName)]
-        struct Counts {
-            #[diesel(sql_type=BigInt)]
-            sites: i64,
-            #[diesel(sql_type=Nullable<BigInt>)]
-            accounts: Option<i64>,
-            #[diesel(sql_type=BigInt)]
-            counted_sites: i64,
-            #[diesel(sql_type=Nullable<Timestamptz>)]
-            oldest: Option<DateTime<Utc>>,
-        }
+        use diesel::dsl::{case_when, count, count_star, min, sum};
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        // Unknown counts are not zero. A failed/stale observation is not fresh data.
-        let r:Counts = diesel::sql_query("SELECT count(*) AS sites, sum(CASE WHEN o.user_count>=0 THEN o.user_count END)::bigint AS accounts,
-            count(CASE WHEN o.user_count>=0 THEN 1 END) AS counted_sites,
-            CASE WHEN count(CASE WHEN o.user_count>=0 THEN 1 END) = count(CASE WHEN o.user_count>=0 THEN o.nodeinfo_checked_at END)
-                 THEN min(CASE WHEN o.user_count>=0 THEN o.nodeinfo_checked_at END) END AS oldest
-            FROM directory_sites s LEFT JOIN directory_observations o ON o.site_id=s.id
-            WHERE NOT s.is_hidden AND NOT s.is_force_hidden AND NOT s.is_closed").get_result(&mut conn).await?;
+        // Preserve unknown totals, and expose freshness only if every counted site has a timestamp.
+        use super::int8;
+        let known = obs::user_count.nullable().ge(0_i64);
+        let users = case_when(known, obs::user_count.assume_not_null());
+        let observed = case_when(known, obs::nodeinfo_checked_at.assume_not_null());
+        let (sites, accounts, counted_sites, dated, oldest) = sites::table
+            .left_join(obs::table.on(obs::site_id.eq(sites::id)))
+            .filter(sites::is_hidden.eq(false))
+            .filter(sites::is_force_hidden.eq(false))
+            .filter(sites::is_closed.eq(false))
+            .select((
+                count_star(),
+                int8(sum(users)),
+                count(users),
+                count(observed),
+                min(observed),
+            ))
+            .get_result::<(i64, Option<i64>, i64, i64, Option<DateTime<Utc>>)>(&mut conn)
+            .await?;
         Ok(Statistics {
             preview: false,
-            sites: r.sites,
-            accounts: r.accounts,
-            counted_sites: r.counted_sites,
-            oldest_observation: r.oldest.map(|t| t.to_rfc3339()),
+            sites,
+            accounts,
+            counted_sites,
+            oldest_observation: oldest
+                .filter(|_| dated == counted_sites)
+                .map(|t| t.to_rfc3339()),
         })
     }
 }

@@ -1,12 +1,20 @@
 use super::{members::authorize_action, Database};
+use crate::backend::db::schema::{
+    legacy_members as legacy, media_deletions as deletions, member_linked_accounts as accounts,
+    member_profile_media as media, member_users as users, stored_files as files,
+};
 use crate::backend::{
     auth::{AuthError, AuthenticatedSession},
     profile_refresh::{Asset, Authority, BatchJob, Download, Downloads, Error, Ticket},
     storage::{self, ObjectStore},
 };
+use chrono::{DateTime, Utc};
+#[cfg(test)]
+use diesel::sql_types::{BigInt, Text, Uuid as SqlUuid};
 use diesel::{
+    dsl::{exists, now},
     prelude::*,
-    sql_types::{BigInt, Bool, Nullable, Text, Uuid as SqlUuid},
+    sql_types::Timestamptz,
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::{Map, Value};
@@ -18,39 +26,96 @@ impl From<diesel::result::Error> for Error {
         Self::Unavailable
     }
 }
-#[derive(QueryableByName)]
+
+#[derive(Queryable)]
 struct Account {
-    #[diesel(sql_type=Text)]
-    actor_id: String,
-    #[diesel(sql_type=Text)]
+    actor_url: String,
     handle: String,
 }
-#[derive(QueryableByName)]
+
+#[derive(Queryable)]
 struct Row {
-    #[diesel(sql_type=Nullable<SqlUuid>)]
     source: Option<Uuid>,
-    #[diesel(sql_type=Nullable<Text>)]
     avatar: Option<String>,
-    #[diesel(sql_type=Text)]
-    emojis: String,
-    #[diesel(sql_type=Nullable<SqlUuid>)]
+    emojis: Value,
     request: Option<Uuid>,
-    #[diesel(sql_type=Bool)]
     cooling: bool,
 }
-async fn row(conn: &mut AsyncPgConnection, member: Uuid) -> Result<Row, Error> {
-    Ok(diesel::sql_query("SELECT source_account_id AS source,avatar_key AS avatar,emojis::text,request_id AS request,coalesce(requested_at>now()-interval '1 minute',false) AS cooling FROM member_profile_media WHERE member_id=$1")
-        .bind::<SqlUuid,_>(member).get_result(conn).await?)
+
+async fn media_record(conn: &mut AsyncPgConnection, member: Uuid) -> Result<Option<Row>, Error> {
+    use diesel::pg::expression::extensions::IntervalDsl;
+    let cutoff = now.into_sql::<Timestamptz>() - 1.minute();
+    let cooling = media::requested_at
+        .is_not_null()
+        .and(media::requested_at.assume_not_null().gt(cutoff));
+    Ok(media::table
+        .find(member)
+        .select((
+            media::source_account_id,
+            media::avatar_key,
+            media::emojis,
+            media::request_id,
+            cooling,
+        ))
+        .first(conn)
+        .await
+        .optional()?)
 }
+
+async fn row(conn: &mut AsyncPgConnection, member: Uuid) -> Result<Row, Error> {
+    media_record(conn, member).await?.ok_or(Error::Unavailable)
+}
+
+async fn ensure_media(
+    conn: &mut AsyncPgConnection,
+    member: Uuid,
+    source: Option<Uuid>,
+) -> Result<(), Error> {
+    use diesel::{
+        dsl::{case_when, jsonb_typeof},
+        sql_types::{Nullable, Uuid as SqlUuid},
+    };
+    let emojis = legacy::emojis.nullable();
+    let seed = users::table
+        .left_join(legacy::table.on(legacy::id.eq(users::id)))
+        .filter(users::id.eq(member))
+        .select((
+            users::id,
+            source.into_sql::<Nullable<SqlUuid>>(),
+            legacy::avatar_key.nullable(),
+            case_when(jsonb_typeof(emojis).eq("object"), emojis.assume_not_null())
+                .otherwise(Value::Object(Map::new())),
+        ));
+    diesel::insert_into(media::table)
+        .values(seed)
+        .into_columns((
+            media::member_id,
+            media::source_account_id,
+            media::avatar_key,
+            media::emojis,
+        ))
+        .on_conflict_do_nothing()
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn account(
     conn: &mut AsyncPgConnection,
     session: &AuthenticatedSession,
     id: Uuid,
 ) -> Result<Account, Error> {
     authorize_action(conn, session, false).await?;
-    diesel::sql_query("SELECT actor_url AS actor_id,handle FROM member_linked_accounts WHERE id=$1 AND member_id=$2")
-        .bind::<SqlUuid,_>(id).bind::<SqlUuid,_>(session.member.id).get_result(conn).await.optional()?.ok_or(Error::Auth(AuthError::AccountNotFound))
+    accounts::table
+        .filter(accounts::id.eq(id))
+        .filter(accounts::member_id.eq(session.member.id))
+        .select((accounts::actor_url, accounts::handle))
+        .first::<Account>(conn)
+        .await
+        .optional()?
+        .ok_or(Error::Auth(AuthError::AccountNotFound))
 }
+
 async fn current(conn: &mut AsyncPgConnection, ticket: &Ticket) -> Result<Row, Error> {
     match &ticket.authority {
         Authority::Member(session) => {
@@ -58,7 +123,7 @@ async fn current(conn: &mut AsyncPgConnection, ticket: &Ticket) -> Result<Row, E
                 return Err(Error::Superseded);
             }
             let account = account(conn, session, ticket.account.ok_or(Error::Superseded)?).await?;
-            if Some(account.actor_id) != ticket.actor_id {
+            if Some(account.actor_url) != ticket.actor_id {
                 return Err(Error::ActorChanged);
             }
         }
@@ -82,12 +147,11 @@ async fn current(conn: &mut AsyncPgConnection, ticket: &Ticket) -> Result<Row, E
     }
     Ok(row)
 }
-fn keys(row: &Row) -> Result<Vec<String>, Error> {
-    let emojis: Map<String, Value> =
-        serde_json::from_str(&row.emojis).map_err(|_| Error::Unavailable)?;
-    Ok(row
-        .avatar
-        .iter()
+
+fn keys(avatar: Option<&String>, emojis: &Value) -> Result<Vec<String>, Error> {
+    let emojis = emojis.as_object().ok_or(Error::Unavailable)?;
+    Ok(avatar
+        .into_iter()
         .cloned()
         .chain(emojis.values().filter_map(Value::as_str).map(str::to_owned))
         .collect())
@@ -101,27 +165,54 @@ impl Database {
         automatic: bool,
     ) -> Result<Option<Ticket>, Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            let account = account(conn, session, id).await?;
-            diesel::sql_query("INSERT INTO member_profile_media(member_id,avatar_key,emojis) SELECT u.id,l.avatar_key,CASE WHEN jsonb_typeof(l.emojis)='object' THEN l.emojis ELSE '{}'::jsonb END FROM member_users u LEFT JOIN legacy_members l ON l.id=u.id WHERE u.id=$1 ON CONFLICT DO NOTHING")
-                .bind::<SqlUuid,_>(session.member.id).execute(conn).await?;
-            let before = row(conn, session.member.id).await?;
-            // Linking/re-authenticating another identity must not silently change
-            // the profile source that the member already chose.
-            if automatic && before.source.is_some_and(|source| source != id) { return Ok(None); }
-            if before.cooling { return Err(Error::Busy); }
-            let request = Uuid::new_v4();
-            diesel::sql_query("UPDATE member_profile_media SET request_id=$2,requested_at=now(),refresh_failed=false WHERE member_id=$1")
-                .bind::<SqlUuid,_>(session.member.id).bind::<SqlUuid,_>(request).execute(conn).await?;
-            Ok(Some(Ticket { authority:Authority::Member(session.clone()), member:session.member.id, account:Some(id), actor_id:Some(account.actor_id), handle:account.handle, request }))
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                let account = account(conn, session, id).await?;
+                ensure_media(conn, session.member.id, None).await?;
+                let before = row(conn, session.member.id).await?;
+                // Linking/re-authenticating another identity must not silently change
+                // the profile source that the member already chose.
+                if automatic && before.source.is_some_and(|source| source != id) {
+                    return Ok(None);
+                }
+                if before.cooling {
+                    return Err(Error::Busy);
+                }
+                let request = Uuid::new_v4();
+                diesel::update(media::table.filter(media::member_id.eq(session.member.id)))
+                    .set((
+                        media::request_id.eq(Some(request)),
+                        media::requested_at.eq(now.into_sql::<Timestamptz>().nullable()),
+                        media::refresh_failed.eq(false),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(Some(Ticket {
+                    authority: Authority::Member(session.clone()),
+                    member: session.member.id,
+                    account: Some(id),
+                    actor_id: Some(account.actor_url),
+                    handle: account.handle,
+                    request,
+                }))
+            })
+            .await
     }
 
     pub(crate) async fn fail_profile_refresh(&self, ticket: &Ticket) -> Result<(), Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         // This only closes this exact request; it cannot alter files/ownership.
-        diesel::sql_query("UPDATE member_profile_media SET request_id=NULL,refresh_failed=true WHERE member_id=$1 AND request_id=$2")
-            .bind::<SqlUuid,_>(ticket.member).bind::<SqlUuid,_>(ticket.request).execute(&mut conn).await?;
+        diesel::update(
+            media::table
+                .filter(media::member_id.eq(ticket.member))
+                .filter(media::request_id.eq(Some(ticket.request))),
+        )
+        .set((
+            media::request_id.eq(None::<Uuid>),
+            media::refresh_failed.eq(true),
+        ))
+        .execute(&mut conn)
+        .await?;
         Ok(())
     }
 
@@ -138,46 +229,89 @@ impl Database {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         // Reserve orphan cleanup BEFORE any immutable publication. Both this
         // phase and the final commit recheck session, link and request identity.
-        (&mut *conn).transaction::<_, Error, _>(async |conn| {
-            current(conn, ticket).await?;
-            diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE").execute(conn).await?;
-            for file in std::iter::once(&files.avatar).chain(files.emojis.values()) {
-                if let Download::Image(file) = file {
-                    #[derive(QueryableByName)] struct Flag { #[diesel(sql_type=Bool)] value: bool }
-                    let invalid = diesel::sql_query("SELECT EXISTS(SELECT 1 FROM stored_files WHERE sha256=$1 AND byte_count<>$2 UNION ALL SELECT 1 FROM media_deletions WHERE sha256=$1 AND byte_count<>$2) AS value")
-                        .bind::<Text,_>(&file.object.hash).bind::<BigInt,_>(file.object.bytes).get_result::<Flag>(conn).await?.value;
-                    if invalid { return Err(Error::Unavailable); }
-                    diesel::sql_query("INSERT INTO media_deletions(sha256,byte_count) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                        .bind::<Text,_>(&file.object.hash).bind::<BigInt,_>(file.object.bytes).execute(conn).await?;
+        (&mut *conn)
+            .transaction::<_, Error, _>(async |conn| {
+                current(conn, ticket).await?;
+                crate::backend::db::lock_stored_files(conn).await?;
+                for file in std::iter::once(&files.avatar).chain(files.emojis.values()) {
+                    if let Download::Image(file) = file {
+                        let invalid = diesel::select(
+                            exists(
+                                files::table
+                                    .filter(files::sha256.eq(&file.object.hash))
+                                    .filter(files::byte_count.ne(file.object.bytes)),
+                            )
+                            .or(exists(
+                                deletions::table
+                                    .filter(deletions::sha256.eq(&file.object.hash))
+                                    .filter(deletions::byte_count.ne(file.object.bytes)),
+                            )),
+                        )
+                        .get_result::<bool>(conn)
+                        .await?;
+                        if invalid {
+                            return Err(Error::Unavailable);
+                        }
+                        diesel::insert_into(deletions::table)
+                            .values((
+                                deletions::sha256.eq(&file.object.hash),
+                                deletions::byte_count.eq(file.object.bytes),
+                            ))
+                            .on_conflict_do_nothing()
+                            .execute(conn)
+                            .await?;
+                    }
                 }
-            }
-            Ok(())
-        }).await?;
-        let result = (&mut *conn).transaction(async |conn| {
-            let before = current(conn, ticket).await?;
-            let old_keys = keys(&before)?;
-            let old_emojis: Map<String, Value> = serde_json::from_str(&before.emojis).map_err(|_| Error::Unavailable)?;
-            diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE").execute(conn).await?;
-            let avatar = match files.avatar {
-                Download::Absent => None,
-                Download::Failed => before.avatar,
-                Download::Image(asset) => Some(publish(conn, &mutation, "avatars", asset).await?),
-            };
-            let mut emojis = Map::new();
-            for (name, download) in files.emojis {
-                let key = match download {
-                    Download::Image(asset) => Some(publish(conn, &mutation, "emojis", asset).await?),
-                    Download::Failed => old_emojis.get(&name).and_then(Value::as_str).map(str::to_owned),
+                Ok(())
+            })
+            .await?;
+        let result = (&mut *conn)
+            .transaction(async |conn| {
+                let before = current(conn, ticket).await?;
+                let old_keys = keys(before.avatar.as_ref(), &before.emojis)?;
+                let old_emojis = &before.emojis;
+                crate::backend::db::lock_stored_files(conn).await?;
+                let avatar = match files.avatar {
                     Download::Absent => None,
+                    Download::Failed => before.avatar,
+                    Download::Image(asset) => {
+                        Some(publish(conn, &mutation, "avatars", asset).await?)
+                    }
                 };
-                if let Some(key) = key { emojis.insert(name, Value::String(key)); }
-            }
-            diesel::sql_query("UPDATE member_profile_media SET source_account_id=$2,avatar_key=$3,emojis=$4::jsonb,revision=revision+1,request_id=NULL,refreshed_at=now(),refresh_failed=$5 WHERE member_id=$1")
-                .bind::<SqlUuid,_>(ticket.member).bind::<Nullable<SqlUuid>,_>(ticket.account).bind::<Nullable<Text>,_>(avatar)
-                .bind::<Text,_>(Value::Object(emojis).to_string()).bind::<Bool,_>(files.failed>0).execute(conn).await?;
-            super::media_cleanup::retire_keys(conn, &old_keys).await.map_err(|_| Error::Unavailable)?;
-            Ok(files.failed)
-        }).await;
+                let mut emojis = Map::new();
+                for (name, download) in files.emojis {
+                    let key = match download {
+                        Download::Image(asset) => {
+                            Some(publish(conn, &mutation, "emojis", asset).await?)
+                        }
+                        Download::Failed => old_emojis
+                            .get(&name)
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        Download::Absent => None,
+                    };
+                    if let Some(key) = key {
+                        emojis.insert(name, Value::String(key));
+                    }
+                }
+                diesel::update(media::table.filter(media::member_id.eq(ticket.member)))
+                    .set((
+                        media::source_account_id.eq(ticket.account),
+                        media::avatar_key.eq(avatar),
+                        media::emojis.eq(Value::Object(emojis)),
+                        media::revision.eq(media::revision + 1),
+                        media::request_id.eq(None::<Uuid>),
+                        media::refreshed_at.eq(now.into_sql::<Timestamptz>().nullable()),
+                        media::refresh_failed.eq(files.failed > 0),
+                    ))
+                    .execute(conn)
+                    .await?;
+                super::media_cleanup::retire_keys(conn, &old_keys)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                Ok(files.failed)
+            })
+            .await;
         drop(mutation);
         result
     }
@@ -194,10 +328,12 @@ async fn publish(
         .await
         .map_err(|_| Error::Unavailable)?;
     let key = format!("{prefix}/{}", Uuid::new_v4().simple());
-    diesel::sql_query("INSERT INTO stored_files(object_key,sha256,byte_count) VALUES($1,$2,$3)")
-        .bind::<Text, _>(&key)
-        .bind::<Text, _>(asset.object.hash)
-        .bind::<BigInt, _>(asset.object.bytes)
+    diesel::insert_into(files::table)
+        .values((
+            files::object_key.eq(&key),
+            files::sha256.eq(asset.object.hash),
+            files::byte_count.eq(asset.object.bytes),
+        ))
         .execute(conn)
         .await?;
     Ok(key)
@@ -208,17 +344,29 @@ pub(super) async fn detach(
     member: Uuid,
     account: Uuid,
 ) -> Result<(), AuthError> {
-    let before = diesel::sql_query("SELECT source_account_id AS source,avatar_key AS avatar,emojis::text,request_id AS request,false AS cooling FROM member_profile_media WHERE member_id=$1 AND source_account_id=$2")
-        .bind::<SqlUuid,_>(member).bind::<SqlUuid,_>(account).get_result::<Row>(conn).await.optional()?;
+    let before = media_record(conn, member)
+        .await
+        .map_err(|_| AuthError::Unavailable)?
+        .filter(|row| row.source == Some(account));
     // Invalidate any in-flight request, including one switching source.
-    diesel::sql_query("UPDATE member_profile_media SET request_id=NULL WHERE member_id=$1")
-        .bind::<SqlUuid, _>(member)
+    diesel::update(media::table.filter(media::member_id.eq(member)))
+        .set(media::request_id.eq(None::<Uuid>))
         .execute(conn)
         .await?;
     if let Some(before) = before {
-        let keys = keys(&before).map_err(|_| AuthError::Unavailable)?;
-        diesel::sql_query("UPDATE member_profile_media SET source_account_id=NULL,avatar_key=NULL,emojis='{}',revision=revision+1,refreshed_at=NULL,refresh_failed=false WHERE member_id=$1")
-            .bind::<SqlUuid,_>(member).execute(conn).await?;
+        let keys =
+            keys(before.avatar.as_ref(), &before.emojis).map_err(|_| AuthError::Unavailable)?;
+        diesel::update(media::table.filter(media::member_id.eq(member)))
+            .set((
+                media::source_account_id.eq(None::<Uuid>),
+                media::avatar_key.eq(None::<String>),
+                media::emojis.eq(Value::Object(Map::new())),
+                media::revision.eq(media::revision + 1),
+                media::refreshed_at.eq(None::<DateTime<Utc>>),
+                media::refresh_failed.eq(false),
+            ))
+            .execute(conn)
+            .await?;
         super::media_cleanup::retire_keys(conn, &keys)
             .await
             .map_err(|_| AuthError::Unavailable)?;

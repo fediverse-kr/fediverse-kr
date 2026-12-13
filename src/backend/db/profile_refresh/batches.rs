@@ -1,97 +1,154 @@
 //! Administrator requests are durable authority records, never fake user sessions.
-use super::*;
+use super::{ensure_media, row, Database};
+use crate::backend::db::{
+    pg_advisory_xact_lock,
+    schema::{
+        member_admin_roles as roles, member_legacy_claims as claims,
+        member_linked_accounts as accounts, member_profile_media as media, member_users as users,
+        profile_refresh_batches as batches, profile_refresh_jobs as jobs,
+    },
+};
+use crate::backend::{
+    auth::AuthenticatedSession,
+    profile_refresh::{Authority, BatchJob, Error, Ticket},
+};
 use crate::{
     backend::{db::moderation, moderation::Error as AdminError},
     moderation::ProfileBatch,
 };
+use chrono::{DateTime, Utc};
+use diesel::{
+    dsl::{exists, now},
+    pg::expression::extensions::IntervalDsl,
+    prelude::*,
+    sql_types::{Timestamptz, Uuid as SqlUuid},
+};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use uuid::Uuid;
 
-#[derive(QueryableByName)]
-struct BatchRow {
-    #[diesel(sql_type=SqlUuid)]
-    id: Uuid,
-    #[diesel(sql_type=Text)]
-    state: String,
-    #[diesel(sql_type=BigInt)]
-    total: i64,
-    #[diesel(sql_type=BigInt)]
-    pending: i64,
-    #[diesel(sql_type=BigInt)]
-    running: i64,
-    #[diesel(sql_type=BigInt)]
-    succeeded: i64,
-    #[diesel(sql_type=BigInt)]
-    partial: i64,
-    #[diesel(sql_type=BigInt)]
-    failed: i64,
-    #[diesel(sql_type=BigInt)]
-    skipped: i64,
-    #[diesel(sql_type=BigInt)]
-    cancelled: i64,
+async fn gate(conn: &mut AsyncPgConnection) -> diesel::QueryResult<()> {
+    diesel::select(pg_advisory_xact_lock(6810476213314_i64))
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
-impl From<BatchRow> for ProfileBatch {
-    fn from(v: BatchRow) -> Self {
-        Self {
-            id: v.id.to_string(),
-            state: v.state,
-            total: v.total,
-            pending: v.pending,
-            running: v.running,
-            succeeded: v.succeeded,
-            partial: v.partial,
-            failed: v.failed,
-            skipped: v.skipped,
-            cancelled: v.cancelled,
+
+async fn summary(conn: &mut AsyncPgConnection, id: Uuid) -> Result<ProfileBatch, AdminError> {
+    // One snapshot, at most one aggregate row per job state, even for large batches.
+    let rows = batches::table
+        .left_join(jobs::table.on(jobs::batch_id.eq(batches::id)))
+        .filter(batches::id.eq(id))
+        .group_by((batches::state, jobs::state))
+        .select((
+            batches::state,
+            jobs::state.nullable(),
+            diesel::dsl::count(jobs::member_id.nullable()),
+        ))
+        .load::<(String, Option<String>, i64)>(conn)
+        .await?;
+    let Some((state, _, _)) = rows.as_slice().first() else {
+        return Err(diesel::result::Error::NotFound.into());
+    };
+    let mut result = ProfileBatch {
+        id: id.to_string(),
+        state: state.clone(),
+        total: 0,
+        pending: 0,
+        running: 0,
+        succeeded: 0,
+        partial: 0,
+        failed: 0,
+        skipped: 0,
+        cancelled: 0,
+    };
+    for (_, state, count) in rows {
+        let Some(state) = state else { continue };
+        result.total += count;
+        match state.as_str() {
+            "pending" => result.pending += count,
+            "running" => result.running += count,
+            "succeeded" => result.succeeded += count,
+            "partial" => result.partial += count,
+            "failed" => result.failed += count,
+            "skipped" => result.skipped += count,
+            "cancelled" => result.cancelled += count,
+            _ => {}
         }
     }
+    Ok(result)
 }
-const SUMMARY:&str="SELECT b.id,b.state,count(j.member_id) AS total,count(*) FILTER(WHERE j.state='pending') AS pending,count(*) FILTER(WHERE j.state='running') AS running,count(*) FILTER(WHERE j.state='succeeded') AS succeeded,count(*) FILTER(WHERE j.state='partial') AS partial,count(*) FILTER(WHERE j.state='failed') AS failed,count(*) FILTER(WHERE j.state='skipped') AS skipped,count(*) FILTER(WHERE j.state='cancelled') AS cancelled FROM profile_refresh_batches b LEFT JOIN profile_refresh_jobs j ON j.batch_id=b.id";
-async fn summary(conn: &mut AsyncPgConnection, id: Uuid) -> Result<ProfileBatch, AdminError> {
-    diesel::sql_query(format!("{SUMMARY} WHERE b.id=$1 GROUP BY b.id"))
-        .bind::<SqlUuid, _>(id)
-        .get_result::<BatchRow>(conn)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-#[derive(QueryableByName)]
-struct Id {
-    #[diesel(sql_type=SqlUuid)]
-    id: Uuid,
-}
-#[derive(QueryableByName)]
-struct Flag {
-    #[diesel(sql_type=Bool)]
-    value: bool,
-}
+
 impl Database {
     pub async fn profile_batch_status(
         &self,
         s: &AuthenticatedSession,
     ) -> Result<Option<ProfileBatch>, AdminError> {
         let mut conn = self.pool.get().await.map_err(|_| AdminError::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            moderation::authorize(conn,s,false).await?;
-            let last=diesel::sql_query("SELECT id FROM profile_refresh_batches ORDER BY created_at DESC,id DESC LIMIT 1").get_result::<Id>(conn).await.optional()?;
-            match last {Some(row)=>summary(conn,row.id).await.map(Some),None=>Ok(None)}
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                moderation::authorize(conn, s, false).await?;
+                let last = batches::table
+                    .order((batches::created_at.desc(), batches::id.desc()))
+                    .select(batches::id)
+                    .first::<Uuid>(conn)
+                    .await
+                    .optional()?;
+                match last {
+                    Some(id) => summary(conn, id).await.map(Some),
+                    None => Ok(None),
+                }
+            })
+            .await
     }
+
     pub async fn start_profile_batch(
         &self,
         s: &AuthenticatedSession,
     ) -> Result<ProfileBatch, AdminError> {
         let mut conn = self.pool.get().await.map_err(|_| AdminError::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            moderation::gate(conn).await?;
-            moderation::authorize(conn,s,true).await?;
-            if let Some(current)=diesel::sql_query("SELECT id FROM profile_refresh_batches WHERE state='running'").get_result::<Id>(conn).await.optional()? { return summary(conn,current.id).await; }
-            let id=Uuid::new_v4();
-            diesel::sql_query("INSERT INTO profile_refresh_batches(id,actor_id,state) VALUES($1,$2,'running')").bind::<SqlUuid,_>(id).bind::<SqlUuid,_>(s.member.id).execute(conn).await?;
-            // A fixed set: new signups during this batch are not silently added.
-            let count=diesel::sql_query("INSERT INTO profile_refresh_jobs(batch_id,member_id) SELECT $1,id FROM member_users").bind::<SqlUuid,_>(id).execute(conn).await?;
-            if count==0 { diesel::sql_query("UPDATE profile_refresh_batches SET state='complete',finished_at=now() WHERE id=$1").bind::<SqlUuid,_>(id).execute(conn).await?; }
-            summary(conn,id).await
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                gate(conn).await?;
+                moderation::authorize(conn, s, true).await?;
+                if let Some(current) = batches::table
+                    .filter(batches::state.eq("running"))
+                    .select(batches::id)
+                    .first::<Uuid>(conn)
+                    .await
+                    .optional()?
+                {
+                    return summary(conn, current).await;
+                }
+                let id = Uuid::new_v4();
+                diesel::insert_into(batches::table)
+                    .values((
+                        batches::id.eq(id),
+                        batches::actor_id.eq(Some(s.member.id)),
+                        batches::state.eq("running"),
+                    ))
+                    .execute(conn)
+                    .await?;
+                // A fixed set: new signups during this batch are not silently added.
+                let targets = users::table.select((id.into_sql::<SqlUuid>(), users::id));
+                let count = diesel::insert_into(jobs::table)
+                    .values(targets)
+                    .into_columns((jobs::batch_id, jobs::member_id))
+                    .execute(conn)
+                    .await?;
+                if count == 0 {
+                    diesel::update(batches::table.filter(batches::id.eq(id)))
+                        .set((
+                            batches::state.eq("complete"),
+                            batches::finished_at.eq(now.into_sql::<Timestamptz>().nullable()),
+                        ))
+                        .execute(conn)
+                        .await?;
+                }
+                summary(conn, id).await
+            })
+            .await
     }
+
     pub async fn cancel_profile_batch(
         &self,
         s: &AuthenticatedSession,
@@ -100,30 +157,95 @@ impl Database {
         let mut conn = self.pool.get().await.map_err(|_| AdminError::Unavailable)?;
         (&mut *conn)
             .transaction(async |conn| {
-                moderation::gate(conn).await?;
+                gate(conn).await?;
                 moderation::authorize(conn, s, false).await?;
                 cancel(conn, id).await?;
                 summary(conn, id).await
             })
             .await
     }
+
     pub(crate) async fn claim_profile_job(&self) -> Result<Option<BatchJob>, Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            moderation::gate(conn).await.map_err(|_|Error::Unavailable)?;
-            // Revoked/deleted/banned initiators cannot keep changing other users.
-            let batches=diesel::sql_query("SELECT b.id FROM profile_refresh_batches b WHERE b.state='running' AND NOT EXISTS(SELECT 1 FROM member_users u JOIN member_admin_roles r ON r.member_id=u.id WHERE u.id=b.actor_id AND NOT u.is_banned)").load::<Id>(conn).await?;
-            for row in batches { cancel(conn,row.id).await.map_err(|_|Error::Unavailable)?; }
-            diesel::sql_query("UPDATE profile_refresh_jobs j SET state='failed',lease_token=NULL,lease_until=NULL FROM profile_refresh_batches b WHERE b.id=j.batch_id AND b.state='running' AND j.state='running' AND j.lease_until<now() AND j.attempts>=3").execute(conn).await?;
-            finish_batches(conn).await?;
-            #[derive(QueryableByName)] struct Candidate { #[diesel(sql_type=SqlUuid)] batch_id:Uuid, #[diesel(sql_type=SqlUuid)] member_id:Uuid }
-            let candidate=diesel::sql_query("SELECT j.batch_id,j.member_id FROM profile_refresh_jobs j JOIN profile_refresh_batches b ON b.id=j.batch_id WHERE b.state='running' AND (j.state='pending' OR (j.state='running' AND j.lease_until<now())) AND j.attempts<3 ORDER BY j.member_id LIMIT 1 FOR UPDATE OF j").get_result::<Candidate>(conn).await.optional()?;
-            let Some(c)=candidate else {return Ok(None)};
-            let job=BatchJob{batch:c.batch_id,member:c.member_id,lease:Uuid::new_v4()};
-            diesel::sql_query("UPDATE profile_refresh_jobs SET state='running',attempts=attempts+1,lease_token=$3,lease_until=now()+interval '3 minutes' WHERE batch_id=$1 AND member_id=$2").bind::<SqlUuid,_>(job.batch).bind::<SqlUuid,_>(job.member).bind::<SqlUuid,_>(job.lease).execute(conn).await?;
-            Ok(Some(job))
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                gate(conn).await.map_err(|_| Error::Unavailable)?;
+                // Revoked/deleted/banned initiators cannot keep changing other users.
+                let initiator = users::table
+                    .inner_join(roles::table.on(roles::member_id.eq(users::id)))
+                    .filter(users::id.nullable().eq(batches::actor_id))
+                    .filter(users::is_banned.eq(false));
+                let batches_to_cancel = batches::table
+                    .filter(batches::state.eq("running"))
+                    .filter(diesel::dsl::not(exists(initiator)))
+                    .select(batches::id)
+                    .load::<Uuid>(conn)
+                    .await?;
+                for id in batches_to_cancel {
+                    cancel(conn, id).await.map_err(|_| Error::Unavailable)?;
+                }
+                let running_batches = batches::table
+                    .filter(batches::state.eq("running"))
+                    .select(batches::id);
+                diesel::update(
+                    jobs::table
+                        .filter(jobs::batch_id.eq_any(running_batches))
+                        .filter(jobs::state.eq("running"))
+                        .filter(jobs::lease_until.lt(now))
+                        .filter(jobs::attempts.ge(3)),
+                )
+                .set((
+                    jobs::state.eq("failed"),
+                    jobs::lease_token.eq(None::<Uuid>),
+                    jobs::lease_until.eq(None::<DateTime<Utc>>),
+                ))
+                .execute(conn)
+                .await?;
+                finish_batches(conn).await?;
+                let running_batches = batches::table
+                    .filter(batches::state.eq("running"))
+                    .select(batches::id);
+                let candidate = jobs::table
+                    .filter(jobs::batch_id.eq_any(running_batches))
+                    .filter(
+                        jobs::state
+                            .eq("pending")
+                            .or(jobs::state.eq("running").and(jobs::lease_until.lt(now))),
+                    )
+                    .filter(jobs::attempts.lt(3))
+                    .order(jobs::member_id)
+                    .limit(1)
+                    .for_update()
+                    .select((jobs::batch_id, jobs::member_id))
+                    .first::<(Uuid, Uuid)>(conn)
+                    .await
+                    .optional()?;
+                let Some((batch, member)) = candidate else {
+                    return Ok(None);
+                };
+                let job = BatchJob {
+                    batch,
+                    member,
+                    lease: Uuid::new_v4(),
+                };
+                diesel::update(
+                    jobs::table
+                        .filter(jobs::batch_id.eq(job.batch))
+                        .filter(jobs::member_id.eq(job.member)),
+                )
+                .set((
+                    jobs::state.eq("running"),
+                    jobs::attempts.eq(jobs::attempts + 1),
+                    jobs::lease_token.eq(Some(job.lease)),
+                    jobs::lease_until.eq((now.into_sql::<Timestamptz>() + 3.minutes()).nullable()),
+                ))
+                .execute(conn)
+                .await?;
+                Ok(Some(job))
+            })
+            .await
     }
+
     pub(crate) async fn complete_profile_job(
         &self,
         job: &BatchJob,
@@ -133,83 +255,215 @@ impl Database {
             return Err(Error::Unavailable);
         }
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            moderation::gate(conn).await.map_err(|_|Error::Unavailable)?;
-            diesel::sql_query("UPDATE profile_refresh_jobs SET state=$4,lease_token=NULL,lease_until=NULL WHERE batch_id=$1 AND member_id=$2 AND lease_token=$3 AND state='running' AND lease_until>now()").bind::<SqlUuid,_>(job.batch).bind::<SqlUuid,_>(job.member).bind::<SqlUuid,_>(job.lease).bind::<Text,_>(outcome).execute(conn).await?;
-            finish_batches(conn).await
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                gate(conn).await.map_err(|_| Error::Unavailable)?;
+                diesel::update(
+                    jobs::table
+                        .filter(jobs::batch_id.eq(job.batch))
+                        .filter(jobs::member_id.eq(job.member))
+                        .filter(jobs::lease_token.eq(Some(job.lease)))
+                        .filter(jobs::state.eq("running"))
+                        .filter(jobs::lease_until.gt(now)),
+                )
+                .set((
+                    jobs::state.eq(outcome),
+                    jobs::lease_token.eq(None::<Uuid>),
+                    jobs::lease_until.eq(None::<DateTime<Utc>>),
+                ))
+                .execute(conn)
+                .await?;
+                finish_batches(conn).await
+            })
+            .await
     }
+
     pub(crate) async fn begin_batch_profile(
         &self,
         job: &BatchJob,
     ) -> Result<Option<Ticket>, Error> {
         let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
-        (&mut *conn).transaction(async |conn| {
-            authorize_job(conn,job).await?;
-            let Some(source)=source(conn,job.member).await? else{return Ok(None)};
-            diesel::sql_query("INSERT INTO member_profile_media(member_id,source_account_id,avatar_key,emojis) SELECT u.id,$2,l.avatar_key,CASE WHEN jsonb_typeof(l.emojis)='object' THEN l.emojis ELSE '{}'::jsonb END FROM member_users u LEFT JOIN legacy_members l ON l.id=u.id WHERE u.id=$1 ON CONFLICT DO NOTHING").bind::<SqlUuid,_>(job.member).bind::<Nullable<SqlUuid>,_>(source.account).execute(conn).await?;
-            if row(conn,job.member).await?.cooling {return Err(Error::Busy)}
-            let request=Uuid::new_v4();
-            diesel::sql_query("UPDATE member_profile_media SET request_id=$2,requested_at=now(),refresh_failed=false WHERE member_id=$1").bind::<SqlUuid,_>(job.member).bind::<SqlUuid,_>(request).execute(conn).await?;
-            Ok(Some(Ticket{authority:Authority::Batch(job.clone()),member:job.member,account:source.account,actor_id:source.actor_id,handle:source.handle,request}))
-        }).await
+        (&mut *conn)
+            .transaction(async |conn| {
+                authorize_job(conn, job).await?;
+                let Some(source) = source(conn, job.member).await? else {
+                    return Ok(None);
+                };
+                ensure_media(conn, job.member, source.account).await?;
+                if row(conn, job.member).await?.cooling {
+                    return Err(Error::Busy);
+                }
+                let request = Uuid::new_v4();
+                diesel::update(media::table.filter(media::member_id.eq(job.member)))
+                    .set((
+                        media::request_id.eq(Some(request)),
+                        media::requested_at
+                            .eq(now.into_sql::<diesel::sql_types::Timestamptz>().nullable()),
+                        media::refresh_failed.eq(false),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(Some(Ticket {
+                    authority: Authority::Batch(job.clone()),
+                    member: job.member,
+                    account: source.account,
+                    actor_id: source.actor_id,
+                    handle: source.handle,
+                    request,
+                }))
+            })
+            .await
     }
 }
+
 async fn cancel(conn: &mut AsyncPgConnection, id: Uuid) -> Result<(), AdminError> {
-    diesel::sql_query("UPDATE profile_refresh_batches SET state='cancelled',finished_at=now() WHERE id=$1 AND state='running'").bind::<SqlUuid,_>(id).execute(conn).await?;
-    diesel::sql_query("UPDATE profile_refresh_jobs SET state='cancelled',lease_token=NULL,lease_until=NULL WHERE batch_id=$1 AND state IN ('pending','running')").bind::<SqlUuid,_>(id).execute(conn).await?;
+    diesel::update(
+        batches::table
+            .filter(batches::id.eq(id))
+            .filter(batches::state.eq("running")),
+    )
+    .set((
+        batches::state.eq("cancelled"),
+        batches::finished_at.eq(now.into_sql::<Timestamptz>().nullable()),
+    ))
+    .execute(conn)
+    .await?;
+    diesel::update(
+        jobs::table
+            .filter(jobs::batch_id.eq(id))
+            .filter(jobs::state.eq_any(["pending", "running"])),
+    )
+    .set((
+        jobs::state.eq("cancelled"),
+        jobs::lease_token.eq(None::<Uuid>),
+        jobs::lease_until.eq(None::<DateTime<Utc>>),
+    ))
+    .execute(conn)
+    .await?;
     Ok(())
 }
+
 async fn finish_batches(conn: &mut AsyncPgConnection) -> Result<(), Error> {
-    diesel::sql_query("UPDATE profile_refresh_batches b SET state='complete',finished_at=now() WHERE state='running' AND NOT EXISTS(SELECT 1 FROM profile_refresh_jobs j WHERE j.batch_id=b.id AND j.state IN ('pending','running'))").execute(conn).await?;
+    let unfinished = jobs::table
+        .filter(jobs::batch_id.eq(batches::id))
+        .filter(jobs::state.eq_any(["pending", "running"]));
+    diesel::update(
+        batches::table
+            .filter(batches::state.eq("running"))
+            .filter(diesel::dsl::not(exists(unfinished))),
+    )
+    .set((
+        batches::state.eq("complete"),
+        batches::finished_at.eq(now.into_sql::<Timestamptz>().nullable()),
+    ))
+    .execute(conn)
+    .await?;
     Ok(())
 }
+
 pub(super) async fn authorize_job(
     conn: &mut AsyncPgConnection,
     job: &BatchJob,
 ) -> Result<(), Error> {
-    moderation::gate(conn)
-        .await
-        .map_err(|_| Error::Unavailable)?;
+    gate(conn).await.map_err(|_| Error::Unavailable)?;
     // Match the batch/lease before locking the target. Role changes take the same gate.
-    let allowed=diesel::sql_query("SELECT u.id FROM profile_refresh_batches b JOIN profile_refresh_jobs j ON j.batch_id=b.id JOIN member_users u ON u.id=b.actor_id JOIN member_admin_roles r ON r.member_id=u.id WHERE b.id=$1 AND b.state='running' AND j.member_id=$2 AND j.state='running' AND j.lease_token=$3 AND j.lease_until>now() AND NOT u.is_banned FOR NO KEY UPDATE OF u")
-        .bind::<SqlUuid,_>(job.batch).bind::<SqlUuid,_>(job.member).bind::<SqlUuid,_>(job.lease).get_result::<Id>(conn).await.optional()?.is_some();
+    let active = batches::table
+        .inner_join(jobs::table.on(jobs::batch_id.eq(batches::id)))
+        .filter(batches::actor_id.eq(users::id.nullable()))
+        .filter(batches::id.eq(job.batch))
+        .filter(batches::state.eq("running"))
+        .filter(jobs::member_id.eq(job.member))
+        .filter(jobs::state.eq("running"))
+        .filter(jobs::lease_token.eq(job.lease))
+        .filter(jobs::lease_until.gt(now));
+    let allowed = users::table
+        .filter(users::is_banned.eq(false))
+        .filter(exists(roles::table.filter(roles::member_id.eq(users::id))))
+        .filter(exists(active))
+        .select(users::id)
+        .for_no_key_update()
+        .first::<Uuid>(conn)
+        .await
+        .optional()?
+        .is_some();
     if !allowed {
         return Err(Error::Superseded);
     }
     // No synthetic session is made for the target member.
-    let available = diesel::sql_query(
-        "SELECT NOT is_banned AS value FROM member_users WHERE id=$1 FOR NO KEY UPDATE",
-    )
-    .bind::<SqlUuid, _>(job.member)
-    .get_result::<Flag>(conn)
-    .await
-    .optional()?
-    .is_some_and(|r| r.value);
+    let available = users::table
+        .find(job.member)
+        .for_no_key_update()
+        .select(users::is_banned)
+        .first::<bool>(conn)
+        .await
+        .optional()?
+        .is_some_and(|banned| !banned);
     if !available {
         return Err(Error::Superseded);
     }
     Ok(())
 }
-#[derive(QueryableByName)]
+
 pub(super) struct Source {
-    #[diesel(sql_type=Nullable<SqlUuid>)]
     pub account: Option<Uuid>,
-    #[diesel(sql_type=Nullable<Text>)]
     pub actor_id: Option<String>,
-    #[diesel(sql_type=Text)]
     pub handle: String,
 }
+
+#[derive(Queryable)]
+struct LinkedSource {
+    account: Uuid,
+    actor_id: String,
+    handle: String,
+}
+
 pub(super) async fn source(
     conn: &mut AsyncPgConnection,
     member: Uuid,
 ) -> Result<Option<Source>, Error> {
     // A chosen source wins. Never choose a different identity after unlinking.
-    let linked=diesel::sql_query("SELECT a.id AS account,a.actor_url AS actor_id,a.handle FROM member_linked_accounts a LEFT JOIN member_profile_media m ON m.member_id=a.member_id WHERE a.member_id=$1 AND (m.source_account_id=a.id OR (m.member_id IS NULL AND (SELECT count(*) FROM member_linked_accounts x WHERE x.member_id=a.member_id)=1)) LIMIT 1").bind::<SqlUuid,_>(member).get_result::<Source>(conn).await.optional()?;
-    if linked.is_some() {
-        return Ok(linked);
+    let other = diesel::alias!(accounts as other_account);
+    let multiple = other
+        .filter(other.field(accounts::member_id).eq(accounts::member_id))
+        .filter(other.field(accounts::id).ne(accounts::id));
+    if let Some(source) = accounts::table
+        .left_join(media::table.on(media::member_id.eq(accounts::member_id)))
+        .filter(accounts::member_id.eq(member))
+        .filter(
+            media::source_account_id
+                .nullable()
+                .eq(accounts::id.nullable())
+                .or(media::member_id
+                    .nullable()
+                    .is_null()
+                    .and(diesel::dsl::not(exists(multiple)))),
+        )
+        .select((accounts::id, accounts::actor_url, accounts::handle))
+        .first::<LinkedSource>(conn)
+        .await
+        .optional()?
+    {
+        return Ok(Some(Source {
+            account: Some(source.account),
+            actor_id: Some(source.actor_id),
+            handle: source.handle,
+        }));
     }
     // Unclaimed Phoenix members still have their original address. Resolving
     // media must NOT pin the actor, attach an account, or grant login rights.
-    diesel::sql_query("SELECT NULL::uuid AS account,NULL::text AS actor_id,c.handle FROM member_legacy_claims c WHERE c.member_id=$1 AND c.actor_url IS NULL AND NOT EXISTS(SELECT 1 FROM member_linked_accounts a WHERE a.member_id=c.member_id)").bind::<SqlUuid,_>(member).get_result::<Source>(conn).await.optional().map_err(Into::into)
+    let handle = claims::table
+        .filter(claims::member_id.eq(member))
+        .filter(claims::actor_url.is_null())
+        .filter(diesel::dsl::not(exists(
+            accounts::table.filter(accounts::member_id.eq(claims::member_id)),
+        )))
+        .select(claims::handle)
+        .first::<String>(conn)
+        .await
+        .optional()?;
+    Ok(handle.map(|handle| Source {
+        account: None,
+        actor_id: None,
+        handle,
+    }))
 }

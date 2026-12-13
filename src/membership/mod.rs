@@ -1,5 +1,6 @@
 pub mod api;
 pub mod api_login;
+pub mod dm_login;
 #[cfg(feature = "server")]
 pub mod http;
 pub mod pages;

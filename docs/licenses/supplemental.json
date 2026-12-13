@@ -117,13 +117,13 @@
     },
     {
       "name": "dioxus-asset-resolver",
-      "version": "0.7.10",
+      "version": "0.7.12",
       "license": "MIT",
       "files": [
         {
           "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT"
+          "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/e1b626bb61d71a1b4778d5c41cb4705d4535ce6a/LICENSE-MIT"
         }
       ]
     },
@@ -513,13 +513,13 @@
     },
     {
       "name": "dioxus",
-      "version": "0.7.9",
+      "version": "0.7.10",
       "license": "MIT",
       "files": [
         {
           "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/bfcc111817b03c5f737374037eabef8eb6795e46/LICENSE-MIT"
+          "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT"
         }
       ]
     },

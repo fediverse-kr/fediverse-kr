@@ -11,7 +11,6 @@
 @keyframes headline-enter { 0%, 35% { opacity: 0; transform: translateY(6px); } 100% { opacity: 1; transform: none; } }
 .landing-headline .headline-accent { color: #6253c6; }
 .landing-copy > p { margin-top: 28px; color: var(--muted); font-size: 15px; line-height: 1.85; word-break: keep-all; }
-.landing-copy > p > span { display: inline-block; }
 .landing-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; margin-top: 20px; }
 .landing-learn-link { margin-top: 0; }
 .landing-join-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); font-size: 14px; font-weight: 650; text-decoration: underline; text-decoration-color: #b9b0e4; text-underline-offset: 5px; }

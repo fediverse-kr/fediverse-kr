@@ -11,7 +11,12 @@ use crate::backend::{
     site_registration::{CheckedSite, Error, MAX_REGISTRATIONS_PER_DAY, MIN_ACCOUNT_AGE_DAYS},
 };
 use chrono::{DateTime, Duration, Utc};
-use diesel::{dsl::exists, prelude::*};
+use diesel::{
+    dsl::{exists, now},
+    pg::expression::extensions::IntervalDsl,
+    prelude::*,
+    sql_types::Timestamptz,
+};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 impl From<diesel::result::Error> for Error {
@@ -22,7 +27,7 @@ impl From<diesel::result::Error> for Error {
 
 async fn eligible(conn: &mut AsyncPgConnection, s: &AuthenticatedSession) -> Result<(), Error> {
     authorize_action(conn, s, false).await?;
-    let at = diesel::select(diesel::dsl::sql::<diesel::sql_types::Timestamptz>("now()"))
+    let at = diesel::select(now.into_sql::<Timestamptz>())
         .get_result::<DateTime<Utc>>(conn)
         .await?;
     // A server-registration capability, never a signup/login restriction. The
@@ -40,15 +45,12 @@ async fn eligible(conn: &mut AsyncPgConnection, s: &AuthenticatedSession) -> Res
     if !old_enough {
         return Err(Error::Ineligible);
     }
-    let count =
-        registrations::table
-            .filter(registrations::member_id.eq(s.member.id))
-            .filter(registrations::created_at.gt(
-                diesel::dsl::sql::<diesel::sql_types::Timestamptz>("now()-interval '1 day'"),
-            ))
-            .count()
-            .get_result::<i64>(conn)
-            .await?;
+    let count = registrations::table
+        .filter(registrations::member_id.eq(s.member.id))
+        .filter(registrations::created_at.gt(now.into_sql::<Timestamptz>() - 1.day()))
+        .count()
+        .get_result::<i64>(conn)
+        .await?;
     if count >= MAX_REGISTRATIONS_PER_DAY {
         return Err(Error::RateLimited);
     }
@@ -95,10 +97,9 @@ impl Database {
         (&mut *c)
             .transaction(async move |c| {
                 eligible(c, s).await?;
-                let at =
-                    diesel::select(diesel::dsl::sql::<diesel::sql_types::Timestamptz>("now()"))
-                        .get_result::<DateTime<Utc>>(c)
-                        .await?;
+                let at = diesel::select(now.into_sql::<Timestamptz>())
+                    .get_result::<DateTime<Utc>>(c)
+                    .await?;
                 let observed = checked.observation();
                 if at - observed.checked_at > Duration::minutes(2)
                     || observed.checked_at - at > Duration::seconds(30)
@@ -131,8 +132,10 @@ impl Database {
                     .values((
                         jobs::id.eq(Uuid::new_v4()),
                         jobs::site_id.eq(id),
-                        jobs::scheduled_at.eq(diesel::dsl::sql::<diesel::sql_types::Timestamptz>(
-                            "to_timestamp(floor(extract(epoch FROM now())/1800)*1800)",
+                        jobs::scheduled_at.eq(super::date_bin(
+                            30.minutes(),
+                            now.into_sql::<Timestamptz>(),
+                            DateTime::<Utc>::UNIX_EPOCH,
                         )),
                     ))
                     .execute(c)

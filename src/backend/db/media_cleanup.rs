@@ -1,10 +1,15 @@
 //! Runtime file retirement. The import inventory is deliberately not edited.
 //! No storage IO happens in the membership transaction: only durable intent.
-use super::{Database, StoreError};
+use super::{
+    schema::{media_deletions as queue, stored_files as files},
+    Database, StoreError,
+};
 use crate::backend::storage::{self, ObjectRef, ObjectStore};
 use diesel::{
+    dsl::{exists, now},
+    pg::expression::extensions::IntervalDsl,
     prelude::*,
-    sql_types::{Array, BigInt, Bool, Text, Uuid as SqlUuid},
+    sql_types::{Array, Text, Timestamptz, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -17,13 +22,9 @@ struct Key {
     #[diesel(sql_type = Text)]
     key: String,
 }
-#[derive(QueryableByName)]
-struct Job {
-    #[diesel(sql_type = Text)]
-    hash: String,
-    #[diesel(sql_type = BigInt)]
-    bytes: i64,
-}
+#[cfg(test)]
+use diesel::sql_types::{BigInt, Bool};
+#[cfg(test)]
 #[derive(QueryableByName)]
 struct Flag {
     #[diesel(sql_type = Bool)]
@@ -53,9 +54,7 @@ pub(super) async fn retire_keys(
     if keys.is_empty() {
         return Ok(());
     }
-    diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE")
-        .execute(conn)
-        .await?;
+    crate::backend::db::lock_stored_files(conn).await?;
     diesel::sql_query("WITH retired AS (
         DELETE FROM stored_files f WHERE f.object_key=ANY($1)
         AND NOT EXISTS(SELECT 1 FROM legacy_members m WHERE m.avatar_key=f.object_key)
@@ -101,39 +100,64 @@ impl Database {
         Fut: std::future::Future<Output = Result<(), storage::Error>> + Send,
     {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
-        if !diesel::sql_query(
-            "SELECT EXISTS(SELECT 1 FROM media_deletions WHERE available_at<=now()) AS value",
-        )
-        .get_result::<Flag>(&mut conn)
-        .await?
-        .value
+        if !diesel::select(exists(queue::table.filter(queue::available_at.le(now))))
+            .get_result::<bool>(&mut conn)
+            .await?
         {
             return Ok(false);
         }
-        (&mut *conn).transaction(async move |conn| {
-            // NOWAIT keeps cleanup from holding up a busy metadata writer. The
-            // supervisor backs off instead of spinning or widening the lock set.
-            diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE NOWAIT").execute(conn).await?;
-            let Some(job) = diesel::sql_query("SELECT sha256 AS hash,byte_count AS bytes FROM media_deletions
-                WHERE available_at<=now() ORDER BY available_at,sha256 LIMIT 1 FOR UPDATE SKIP LOCKED")
-                .get_result::<Job>(conn).await.optional()? else { return Ok(false); };
-            let referenced = diesel::sql_query("SELECT EXISTS(SELECT 1 FROM stored_files WHERE sha256=$1) AS value")
-                .bind::<Text,_>(&job.hash).get_result::<Flag>(conn).await?.value;
-            let result = if referenced { Ok(()) } else {
-                delete(ObjectRef { hash:job.hash.clone(), bytes:job.bytes }).await
-            };
-            if result.is_ok() {
-                diesel::sql_query("DELETE FROM media_deletions WHERE sha256=$1")
-                    .bind::<Text,_>(&job.hash).execute(conn).await?;
-            } else {
-                diesel::sql_query("UPDATE media_deletions SET
-                    available_at=now()+make_interval(secs=>least(3600,60*power(2,least(attempts,6)))::double precision),
-                    attempts=least(attempts+1,65535) WHERE sha256=$1")
-                    .bind::<Text,_>(&job.hash).execute(conn).await?;
-                // No error text, original paths, member identities or hashes.
-                eprintln!("Media cleanup deferred; retry scheduled");
-            }
-            Ok(true)
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                // NOWAIT keeps cleanup from holding up a busy metadata writer. The
+                // supervisor backs off instead of spinning or widening the lock set.
+                diesel::sql_query("LOCK TABLE stored_files IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+                    .execute(conn)
+                    .await?;
+                let Some((hash, bytes, attempts)) = queue::table
+                    .filter(queue::available_at.le(now))
+                    .order((queue::available_at, queue::sha256))
+                    .select((queue::sha256, queue::byte_count, queue::attempts))
+                    .for_update()
+                    .skip_locked()
+                    .first::<(String, i64, i32)>(conn)
+                    .await
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                let referenced =
+                    diesel::select(exists(files::table.filter(files::sha256.eq(&hash))))
+                        .get_result::<bool>(conn)
+                        .await?;
+                let result = if referenced {
+                    Ok(())
+                } else {
+                    delete(ObjectRef {
+                        hash: hash.clone(),
+                        bytes,
+                    })
+                    .await
+                };
+                if result.is_ok() {
+                    diesel::delete(queue::table.find(hash))
+                        .execute(conn)
+                        .await?;
+                } else {
+                    // attempts is read under this transaction's row lock. Double the delay up to one hour.
+                    let minutes = (1_i32 << attempts.clamp(0, 6)).min(60);
+                    diesel::update(queue::table.find(hash))
+                        .set((
+                            queue::available_at
+                                .eq(now.into_sql::<Timestamptz>() + minutes.minutes()),
+                            queue::attempts.eq(attempts.saturating_add(1).min(65535)),
+                        ))
+                        .execute(conn)
+                        .await?;
+                    // No error text, original paths, member identities or hashes.
+                    eprintln!("Media cleanup deferred; retry scheduled");
+                }
+                Ok(true)
+            })
+            .await
     }
 }

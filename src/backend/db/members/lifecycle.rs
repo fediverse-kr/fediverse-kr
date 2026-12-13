@@ -178,33 +178,87 @@ impl Database {
         session: &AuthenticatedSession,
     ) -> Result<(), AuthError> {
         let mut conn = self.pool.get().await.map_err(|_| AuthError::Unavailable)?;
-        (&mut *conn).transaction(async move |conn| {
-            let current = authorize(conn, session, true).await?;
-            cancel_identity_challenges(conn, current.id).await?;
-            let media_keys = super::super::media_cleanup::member_keys(conn, current.id).await
-                .map_err(|_| AuthError::Unavailable)?;
-            // Phoenix Accounts.withdraw_user semantics: tombstone comments,
-            // detach author/report/owner relationships, remove membership.
-            // Bodies/reports remain for moderation; do not present as erasure.
-            use diesel::sql_types::Uuid as SqlUuid;
-            diesel::sql_query("SELECT s.id FROM directory_sites s JOIN directory_site_details d ON d.site_id=s.id WHERE d.owner_id=$1 ORDER BY s.id FOR UPDATE OF s")
-                .bind::<SqlUuid,_>(current.id).execute(conn).await?;
-            for sql in [
-                "INSERT INTO directory_site_edits(id,site_id,actor_id,action,revision,previous) SELECT gen_random_uuid(),s.id,$1,'withdraw',d.revision,jsonb_build_object('site',to_jsonb(s),'details',to_jsonb(d)) FROM directory_site_details d JOIN directory_sites s ON s.id=d.site_id WHERE d.owner_id=$1",
-                "UPDATE directory_site_details SET owner_id=NULL,owner_method=NULL,revision=revision+1,updated_at=now() WHERE owner_id=$1",
-                "UPDATE community_comments SET is_deleted=true, user_id=NULL, updated_at=now() AT TIME ZONE 'UTC' WHERE user_id=$1",
-                "UPDATE community_reports SET reporter_id=NULL WHERE reporter_id=$1",
-                "UPDATE community_reports SET resolved_by_id=NULL WHERE resolved_by_id=$1",
-                "UPDATE legacy_sites SET admin_user_id=NULL, admin_verified_via=NULL WHERE admin_user_id=$1",
-                "DELETE FROM member_legacy_claims WHERE member_id=$1",
-                "DELETE FROM legacy_members WHERE id=$1",
-            ] {
-                diesel::sql_query(sql).bind::<SqlUuid,_>(current.id).execute(conn).await?;
-            }
-            diesel::delete(users::table.find(current.id)).execute(conn).await?;
-            super::super::media_cleanup::retire_keys(conn, &media_keys).await
-                .map_err(|_| AuthError::Unavailable)?;
-            Ok(())
-        }).await
+        (&mut *conn)
+            .transaction(async move |conn| {
+                let current = authorize(conn, session, true).await?;
+                cancel_identity_challenges(conn, current.id).await?;
+                let media_keys = super::super::media_cleanup::member_keys(conn, current.id)
+                    .await
+                    .map_err(|_| AuthError::Unavailable)?;
+                // Phoenix Accounts.withdraw_user semantics: tombstone comments,
+                // detach author/report/owner relationships, remove membership.
+                // Bodies/reports remain for moderation; do not present as erasure.
+                use super::super::schema::{
+                    community_comments as comments, community_reports as reports,
+                    directory_site_details as details, directory_sites as sites, legacy_members,
+                    legacy_sites, member_legacy_claims as claims,
+                };
+                let owned = details::table.filter(details::owner_id.eq(current.id));
+                sites::table
+                    .filter(sites::id.eq_any(owned.select(details::site_id)))
+                    .order(sites::id)
+                    .select(sites::id)
+                    .for_update()
+                    .execute(conn)
+                    .await?;
+                // Capture whole PostgreSQL rows with the same JSON shape as the owner edit audit.
+                const WITHDRAW_AUDIT: &str =
+                    "INSERT INTO directory_site_edits(id,site_id,actor_id,action,revision,previous)
+    SELECT gen_random_uuid(),s.id,$1,'withdraw',d.revision,
+           jsonb_build_object('site',to_jsonb(s),'details',to_jsonb(d))
+    FROM directory_site_details d JOIN directory_sites s ON s.id=d.site_id WHERE d.owner_id=$1";
+                diesel::sql_query(WITHDRAW_AUDIT)
+                    .bind::<diesel::sql_types::Uuid, _>(current.id)
+                    .execute(conn)
+                    .await?;
+                diesel::update(owned)
+                    .set((
+                        details::owner_id.eq(None::<Uuid>),
+                        details::owner_method.eq(None::<String>),
+                        details::revision.eq(details::revision + 1),
+                        details::updated_at.eq(now),
+                    ))
+                    .execute(conn)
+                    .await?;
+                diesel::update(comments::table.filter(comments::user_id.eq(current.id)))
+                    .set((
+                        comments::is_deleted.eq(true),
+                        comments::user_id.eq(None::<Uuid>),
+                        comments::updated_at.eq(now.into_sql::<Timestamptz>().at_time_zone("UTC")),
+                    ))
+                    .execute(conn)
+                    .await?;
+                diesel::update(reports::table.filter(reports::reporter_id.eq(current.id)))
+                    .set(reports::reporter_id.eq(None::<Uuid>))
+                    .execute(conn)
+                    .await?;
+                diesel::update(reports::table.filter(reports::resolved_by_id.eq(current.id)))
+                    .set(reports::resolved_by_id.eq(None::<Uuid>))
+                    .execute(conn)
+                    .await?;
+                diesel::update(
+                    legacy_sites::table.filter(legacy_sites::admin_user_id.eq(current.id)),
+                )
+                .set((
+                    legacy_sites::admin_user_id.eq(None::<Uuid>),
+                    legacy_sites::admin_verified_via.eq(None::<String>),
+                ))
+                .execute(conn)
+                .await?;
+                diesel::delete(claims::table.filter(claims::member_id.eq(current.id)))
+                    .execute(conn)
+                    .await?;
+                diesel::delete(legacy_members::table.find(current.id))
+                    .execute(conn)
+                    .await?;
+                diesel::delete(users::table.find(current.id))
+                    .execute(conn)
+                    .await?;
+                super::super::media_cleanup::retire_keys(conn, &media_keys)
+                    .await
+                    .map_err(|_| AuthError::Unavailable)?;
+                Ok(())
+            })
+            .await
     }
 }

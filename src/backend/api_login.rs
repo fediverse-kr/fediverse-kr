@@ -180,10 +180,11 @@ impl Verified {
         self.verified_at
     }
     pub fn provider(&self) -> &'static str {
-        if self.pending.provider == "mastodon" {
-            "mastodon_oauth"
-        } else {
-            "misskey_miauth"
+        match self.pending.provider.as_str() {
+            "mastodon" => "mastodon_oauth",
+            "misskey" => "misskey_miauth",
+            "dm" => "dm_login",
+            _ => "invalid",
         }
     }
 }
@@ -650,9 +651,16 @@ async fn finish_with(
             )
             .await;
         // Best effort remote revocation even when verification fails. Never retain the token locally.
-        let _=network.json(&pending.origin,"/oauth/revoke",Some(json!({"client_id":creds.client_id,"client_secret":creds.client_secret,"token":token})),None).await;
+        let _ = network
+            .json(
+                &pending.origin,
+                "/oauth/revoke",
+                Some(json!({"client_id":creds.client_id,"client_secret":creds.client_secret,"token":token})),
+                None,
+            )
+            .await;
         result.map_err(|_| FlowError::InvalidChallenge)?
-    } else {
+    } else if pending.provider == "misskey" {
         if !code.is_empty() || miauth_session != pending.id.to_string() {
             return Err(FlowError::InvalidChallenge);
         }
@@ -669,6 +677,8 @@ async fn finish_with(
             return Err(FlowError::InvalidChallenge);
         }
         result["user"].clone()
+    } else {
+        return Err(FlowError::InvalidChallenge);
     };
     // Resolve only the username returned by the approved API, at that API host.
     // A different actor origin must not be trusted as an identity assertion.
@@ -695,8 +705,23 @@ async fn finish_with(
     state.db.complete_api_login(nonce, session, &proof).await
 }
 
+pub(crate) async fn complete_dm(
+    state: &State,
+    pending: Pending,
+    actor: ResolvedActor,
+    nonce: &str,
+    session: Option<&AuthenticatedSession>,
+) -> Result<SessionGrant, FlowError> {
+    let proof = Verified {
+        pending,
+        actor,
+        verified_at: Utc::now(),
+    };
+    state.db.complete_api_login(nonce, session, &proof).await
+}
+
 #[cfg(test)]
-mod integration_tests;
+pub(crate) mod integration_tests;
 
 #[cfg(test)]
 mod tests {

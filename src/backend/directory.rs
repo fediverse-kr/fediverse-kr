@@ -9,6 +9,8 @@ pub struct CrawlJob {
     pub domain: String,
     pub lease_token: Uuid,
     pub needs_icon: bool,
+    pub was_alive: bool,
+    pub lease_until: Option<DateTime<Utc>>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct NodeInfo {
@@ -33,6 +35,8 @@ pub struct Observation {
     pub status: Option<i32>,
     pub health_error: Option<String>,
     pub checked_at: DateTime<Utc>,
+    /// First failed root observation when this check needed confirmation.
+    pub first_failed_at: Option<DateTime<Utc>>,
     pub nodeinfo: Option<NodeInfo>,
     pub nodeinfo_error: Option<String>,
     pub icon: Option<Icon>,
@@ -48,6 +52,7 @@ impl Observation {
             status: None,
             health_error: Some(error.to_owned()),
             checked_at: Utc::now(),
+            first_failed_at: None,
             nodeinfo: None,
             nodeinfo_error: None,
             icon: None,

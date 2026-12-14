@@ -4,6 +4,231 @@ use super::super::schema::{
 use super::*;
 use crate::backend::db::fixtures;
 
+use crate::backend::{
+    crawler::{FetchFuture, Reply, SiteTransport},
+    db::schema::{directory_health_checks as health, directory_jobs as jobs},
+    runtime::check_site,
+};
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use url::Url;
+
+// Local fixture only: no HTTP, DNS or publication transport.
+struct Roots(Mutex<VecDeque<(u16, DateTime<Utc>)>>);
+impl SiteTransport for Roots {
+    fn get<'a>(&'a self, _: &'a Url, _: usize) -> FetchFuture<'a> {
+        Box::pin(async { Err("no_nodeinfo_link") })
+    }
+    fn root<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+        Box::pin(async move {
+            let (status, at) = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("extra root request");
+            Ok((
+                Reply {
+                    url: url.clone(),
+                    status,
+                    body: Ok(vec![]),
+                },
+                at,
+            ))
+        })
+    }
+}
+
+async fn check(db: &Database, site: Uuid, answers: &[(u16, &str)], budget: Duration) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut conn = db.pool.get().await.unwrap();
+    diesel::insert_into(jobs::table)
+        .values((
+            jobs::id.eq(id),
+            jobs::site_id.eq(site),
+            jobs::scheduled_at.eq(now.into_sql::<Timestamptz>() - 1.hours()),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let job = db.claim_site().await.unwrap().unwrap();
+    assert_eq!(job.id, id);
+    let roots = Roots(Mutex::new(
+        answers
+            .iter()
+            .map(|(status, at)| (*status, at.parse().unwrap()))
+            .collect(),
+    ));
+    assert!(check_site(db, &roots, &job, budget).await.unwrap());
+    assert!(
+        roots.0.lock().unwrap().is_empty(),
+        "expected every scripted probe to run"
+    );
+    id
+}
+
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn confirmed_incident_times_survive_polling_and_outbox_retries() {
+    let db = fixtures::database().await;
+    let domain = format!("checks-{}.example.org", Uuid::new_v4().simple());
+    let site = add_site(&db, &domain).await;
+    let normal = Duration::from_secs(60);
+    check(&db, site, &[(200, "2026-12-14T14:29:00Z")], normal).await;
+    check(
+        &db,
+        site,
+        &[(503, "2026-12-14T14:30:00Z"), (200, "2026-12-14T14:30:02Z")],
+        normal,
+    )
+    .await;
+    let timed_out = check(
+        &db,
+        site,
+        &[(503, "2026-12-14T14:31:00Z")],
+        Duration::from_millis(25),
+    )
+    .await;
+    let deferred = check(&db, site, &[(429, "2026-12-14T14:32:00Z")], normal).await;
+    assert!(db
+        .claim_alert_delivery(false, true)
+        .await
+        .unwrap()
+        .is_none());
+    let mut conn = db.pool.get().await.unwrap();
+    for (id, error) in [
+        (timed_out, "collection_timeout"),
+        (deferred, "upstream_backoff"),
+    ] {
+        assert_eq!(
+            jobs::table
+                .find(id)
+                .select(jobs::last_error)
+                .first::<Option<String>>(&mut conn)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(error)
+        );
+        assert_eq!(
+            health::table
+                .find(id)
+                .count()
+                .get_result::<i64>(&mut conn)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert!(observations::table
+        .find(site)
+        .select(observations::is_alive)
+        .first::<bool>(&mut conn)
+        .await
+        .unwrap());
+    drop(conn);
+
+    check(
+        &db,
+        site,
+        &[
+            (503, "2026-12-14T14:59:59Z"),
+            (503, "2026-12-14T15:00:01Z"),
+            (503, "2026-12-14T15:00:03Z"),
+        ],
+        normal,
+    )
+    .await;
+    check(&db, site, &[(503, "2026-12-14T15:02:00Z")], normal).await;
+    check(&db, site, &[(200, "2026-12-14T15:04:00Z")], normal).await;
+    check(&db, site, &[(200, "2026-12-14T15:09:00Z")], normal).await;
+
+    let first = db.claim_alert_delivery(false, true).await.unwrap().unwrap();
+    let text = db
+        .prepare_alert_delivery(&first)
+        .await
+        .unwrap()
+        .unwrap()
+        .message()
+        .unwrap();
+    assert_eq!(
+        text,
+        format!("🔴 {domain}에 접속할 수 없어요.\n23:59 접속 불가 확인")
+    );
+    db.finish_alert_delivery(&first, DeliveryResult::Retryable)
+        .await
+        .unwrap();
+    assert!(db
+        .claim_alert_delivery(false, true)
+        .await
+        .unwrap()
+        .is_none());
+    let mut conn = db.pool.get().await.unwrap();
+    diesel::update(outbox::table.find(first.id))
+        .set(outbox::available_at.eq(now))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let retry = db.claim_alert_delivery(false, true).await.unwrap().unwrap();
+    assert_eq!(retry.id, first.id);
+    assert_ne!(retry.lease_token, first.lease_token);
+    assert_eq!(
+        db.prepare_alert_delivery(&retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .message(),
+        Some(text)
+    );
+    db.finish_alert_delivery(&retry, DeliveryResult::Sent)
+        .await
+        .unwrap();
+    let recovery = db.claim_alert_delivery(false, true).await.unwrap().unwrap();
+    assert_eq!(
+        db.prepare_alert_delivery(&recovery)
+            .await
+            .unwrap()
+            .unwrap()
+            .message()
+            .unwrap(),
+        format!("🟢 {domain}에 다시 접속할 수 있어요.\n23:59 접속 불가 확인 → 00:04 복구 확인")
+    );
+    db.finish_alert_delivery(&recovery, DeliveryResult::Sent)
+        .await
+        .unwrap();
+    assert!(db
+        .claim_alert_delivery(false, true)
+        .await
+        .unwrap()
+        .is_none());
+
+    let mut conn = db.pool.get().await.unwrap();
+    // A pre-migration outage has a recent poll but no trusted start.
+    diesel::delete(observations::table.find(site))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    observe(&db, site, false).await;
+    check(&db, site, &[(503, "2026-12-14T15:10:00Z")], normal).await;
+    check(&db, site, &[(200, "2026-12-14T15:15:00Z")], normal).await;
+    let legacy = db.claim_alert_delivery(false, true).await.unwrap().unwrap();
+    assert_eq!(
+        db.prepare_alert_delivery(&legacy)
+            .await
+            .unwrap()
+            .unwrap()
+            .message()
+            .unwrap(),
+        format!("🟢 {domain}에 다시 접속할 수 있어요.\n00:15 복구 확인")
+    );
+    diesel::delete(sites::table.find(site))
+        .execute(&mut db.pool.get().await.unwrap())
+        .await
+        .unwrap();
+}
+
 async fn add_site(db: &Database, domain: &str) -> Uuid {
     let id = Uuid::new_v4();
     let mut conn = db.pool.get().await.unwrap();
@@ -59,9 +284,24 @@ async fn directory_triggers_capture_registration_material_changes_and_health_tra
         .execute(&mut conn)
         .await
         .unwrap();
-    assert_eq!(event_count(&db, site).await, 2);
+    assert_eq!(event_count(&db, site).await, 1);
     diesel::update(sites::table.find(site))
         .set(sites::name.eq("new name"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(event_count(&db, site).await, 1);
+    diesel::update(details::table.find(site))
+        .set((
+            details::invite_only.eq(true),
+            details::approval_required.eq(true),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(event_count(&db, site).await, 2);
+    diesel::update(details::table.find(site))
+        .set(details::invite_only.eq(false))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -93,9 +333,127 @@ async fn directory_triggers_capture_registration_material_changes_and_health_tra
         .execute(&mut conn)
         .await
         .unwrap();
-    assert_eq!(event_count(&db, site).await, 5);
+    assert_eq!(event_count(&db, site).await, 4);
+    for closed in [true, true, false] {
+        diesel::update(sites::table.find(site))
+            .set(sites::is_closed.eq(closed))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    for open in [Some(true), Some(false), None, Some(false), Some(true)] {
+        diesel::update(observations::table.find(site))
+            .set(observations::registration_open.eq(open))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let kinds = events::table
+        .filter(events::site_id.eq(site))
+        .order(events::created_at)
+        .select(events::event_type)
+        .load::<String>(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        kinds,
+        [
+            "registered",
+            "policy",
+            "policy",
+            "outage",
+            "closed",
+            "reopened",
+            "signup_closed",
+            "signup_open"
+        ]
+    );
 
     diesel::delete(sites::table.find(site))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn software_news_tracks_confirmed_transitions_not_edits() {
+    use super::super::schema::{catalog_software as sw, catalog_software_state as state};
+    let db = fixtures::database().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let name = format!("app-{}", Uuid::new_v4().simple());
+    let id = -971405_i64;
+    diesel::insert_into(sw::table)
+        .values((
+            sw::id.eq(id),
+            sw::name.eq(&name),
+            sw::display_name.eq("not @a-mention"),
+            sw::is_featured.eq(false),
+            sw::display_order.eq(0),
+            sw::inserted_at.eq(now),
+            sw::updated_at.eq(now),
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    diesel::update(sw::table.find(id))
+        .set(sw::description.eq("edit"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    diesel::insert_into(state::table)
+        .values(state::software_id.eq(id))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let first = db.claim_alert_delivery(true, false).await.unwrap().unwrap();
+    let news = db.prepare_alert_delivery(&first).await.unwrap().unwrap();
+    assert_eq!(news.channel, "news");
+    assert_eq!(
+        news.message().unwrap(),
+        format!("새 소프트웨어가 등록됐어요: {name}")
+    );
+    for status in [
+        Some("discontinued"),
+        Some("discontinued"),
+        Some("uncertain"),
+        None,
+        Some("renamed"),
+        Some("discontinued"),
+        Some("resumed"),
+        Some("resumed"),
+    ] {
+        diesel::update(state::table.find(id))
+            .set(state::development_status.eq(status))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    assert!(db
+        .claim_alert_delivery(true, false)
+        .await
+        .unwrap()
+        .is_none());
+    db.finish_alert_delivery(&first, DeliveryResult::Sent)
+        .await
+        .unwrap();
+    for text in ["개발 중단", "개발 중단", "개발 재개"] {
+        let lease = db.claim_alert_delivery(true, false).await.unwrap().unwrap();
+        let item = db.prepare_alert_delivery(&lease).await.unwrap().unwrap();
+        assert_eq!(
+            item.message().unwrap(),
+            format!("소프트웨어 {text}: {name}")
+        );
+        db.finish_alert_delivery(&lease, DeliveryResult::Sent)
+            .await
+            .unwrap();
+    }
+    assert!(db
+        .claim_alert_delivery(true, false)
+        .await
+        .unwrap()
+        .is_none());
+    diesel::delete(sw::table.find(id))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -113,7 +471,7 @@ async fn public_ping_reports_only_transitions() {
     for expected in ["outage", "recovery"] {
         let lease = db.claim_alert_delivery(false, true).await.unwrap().unwrap();
         let job = db.prepare_alert_delivery(&lease).await.unwrap().unwrap();
-        assert_eq!(job.domain, domain);
+        assert_eq!(job.subject, domain);
         assert_eq!(job.channel, "ping");
         assert_eq!(job.event_type, expected);
         // Recovery cannot pass an outage that is still being delivered.
@@ -169,7 +527,7 @@ async fn alert_leases_prevent_duplicate_claims_and_completed_work_is_not_reclaim
     let prepared = db.prepare_alert_delivery(&first).await.unwrap().unwrap();
     assert_eq!(prepared.channel, "news");
     assert_eq!(prepared.event_type, "registered");
-    assert_eq!(prepared.domain, domain);
+    assert_eq!(prepared.subject, domain);
     db.finish_alert_delivery(&first, DeliveryResult::Retryable)
         .await
         .unwrap();

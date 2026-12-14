@@ -1,5 +1,7 @@
 use super::*;
-use crate::directory::catalog::{CatalogQuery, CATEGORY_PAGE_SIZE, SOFTWARE_PAGE_SIZE};
+use crate::directory::catalog::{
+    CatalogQuery, CatalogSort, CATEGORY_PAGE_SIZE, SOFTWARE_PAGE_SIZE,
+};
 
 #[component]
 pub fn CatalogListing(criteria: CatalogQuery) -> Element {
@@ -65,7 +67,16 @@ pub fn CatalogListing(criteria: CatalogQuery) -> Element {
                         div {class:"catalog-results-heading",
                             p {class:"directory-result-count",role:"status","소프트웨어 {number(data.total)}개"}
                             if !criteria.category.is_empty() {p{class:"catalog-kind",{data.labels.iter().find(|k|k.name==criteria.category).map(|k|k.label.clone()).unwrap_or(criteria.category.clone())}}}
-                            if !criteria.query.is_empty() || !criteria.category.is_empty() {Link{class:"text-link",to:Route::Platforms{filters:Default::default()},"초기화"}}
+                            if !criteria.query.is_empty() || !criteria.category.is_empty() {Link{class:"text-link",to:Route::Platforms{filters:CatalogQuery{sort:criteria.sort,..Default::default()}},"초기화"}}
+                            nav {class:"catalog-sort",aria_label:"소프트웨어 정렬",
+                                for (sort, label) in [(CatalogSort::Popular,"사용자 많은 순"),(CatalogSort::Catalog,"카탈로그 순")] {
+                                    if criteria.sort == sort {
+                                        span{aria_current:"true","{label}"}
+                                    } else {
+                                        Link{class:"text-link",to:Route::Platforms{filters:CatalogQuery{sort,page:0,..criteria.clone()}},"{label}"}
+                                    }
+                                }
+                            }
                         }
                         div {class:"software-directory-grid",
                             for item in data.software.clone() {SoftwareCard{key:"{item.name}",item,labels:data.labels.clone()}}

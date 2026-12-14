@@ -119,6 +119,7 @@ diesel::table! {
         observed_description -> Nullable<Text>, registration_open -> Nullable<Bool>,
         user_count -> Nullable<Int8>, active_user_count -> Nullable<Int8>, status_count -> Nullable<Int8>,
         nodeinfo_checked_at -> Nullable<Timestamptz>, nodeinfo_error -> Nullable<Text>, avg_response_time_7d -> Nullable<Int4>,
+        outage_started_at -> Nullable<Timestamptz>,
     }
 }
 diesel::table! {
@@ -155,8 +156,10 @@ diesel::table! {
 }
 diesel::table! {
     directory_alert_events (id) {
-        id -> Uuid, site_id -> Uuid, event_type -> Text, event_key -> Text,
+        id -> Uuid, site_id -> Nullable<Uuid>, software_id -> Nullable<Int8>,
+        event_type -> Text, event_key -> Text,
         created_at -> Timestamptz, public_materialized_at -> Nullable<Timestamptz>,
+        outage_started_at -> Nullable<Timestamptz>, recovered_at -> Nullable<Timestamptz>,
     }
 }
 diesel::table! {

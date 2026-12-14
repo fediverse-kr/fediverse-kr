@@ -97,6 +97,7 @@ async fn owner_refresh_uses_durable_queue_limits_concurrency_and_keeps_closed_ed
         status: Some(200),
         health_error: None,
         checked_at: Utc::now(),
+        first_failed_at: None,
         nodeinfo: Some(NodeInfo {
             name: Some("remote title".into()),
             users: Some(91),

@@ -431,6 +431,14 @@ pub(crate) async fn import_snapshot(
                 }
             }
         }
+        // The catalog is copied directly, before the site projections. Neither
+        // phase represents a new registration in the public directory.
+        if ledger.is_none() {
+            target
+                .batch_execute("SET LOCAL fedkr.legacy_import = 'on'")
+                .await
+                .map_err(|_| Error::Data)?;
+        }
         let mut digest = Sha256::new();
         let mut counts = Vec::new();
         for m in TABLES {
@@ -448,10 +456,6 @@ pub(crate) async fn import_snapshot(
         let reserved = prepare_identities(&mut target, ledger.is_none()).await?;
         validate_key(&mut target).await?;
         if ledger.is_none() {
-            target
-                .batch_execute("SET LOCAL fedkr.legacy_import = 'on'")
-                .await
-                .map_err(|_| Error::Data)?;
             for p in PROJECTIONS {
                 diesel::sql_query(format!(
                     "INSERT INTO public.{} ({}) {}",

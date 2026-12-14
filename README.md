@@ -10,7 +10,7 @@
 - [서버 목록](https://fediverse.kr/servers)에서는 가입 조건과 최근 접속 상태를 확인할 수 있습니다. 로그인하면 서버를 등록하거나 정보를 수정할 수 있습니다.
 - [커뮤니티](https://fediverse.kr/community)에서 한국어로 교류하는 모임과 프로젝트를 찾을 수 있습니다.
 
-소식 받기: [운영 공지](https://ap.fediverse.kr/users/notice) · [서버 등록·변경](https://ap.fediverse.kr/users/news) · [장애·복구](https://ap.fediverse.kr/users/ping)
+소식 받기: [운영 공지](https://ap.fediverse.kr/users/notice) · [서버·소프트웨어 소식](https://ap.fediverse.kr/users/news) · [장애·복구](https://ap.fediverse.kr/users/ping)
 
 ## 개발과 검증
 

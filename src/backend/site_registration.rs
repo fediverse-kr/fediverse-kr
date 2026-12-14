@@ -114,6 +114,8 @@ pub async fn inspect<T: SiteTransport>(
         domain: domain.clone(),
         lease_token: Uuid::new_v4(),
         needs_icon: false,
+        was_alive: false,
+        lease_until: None,
     };
     let observation =
         tokio::time::timeout(Duration::from_secs(30), crawler::collect(transport, &job))

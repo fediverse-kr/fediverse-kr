@@ -1,6 +1,7 @@
 //! Transactional, public-only directory events and delivery leases.
 use super::schema::{
-    directory_alert_events as events, directory_alert_outbox as outbox, directory_sites as sites,
+    catalog_software as sw, directory_alert_events as events, directory_alert_outbox as outbox,
+    directory_sites as sites,
 };
 use super::Database;
 use crate::backend::alerts::{Delivery, DeliveryLease, DeliveryResult};
@@ -14,7 +15,17 @@ use diesel::{
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
-const NEWS: [&str; 2] = ["registered", "changed"];
+const NEWS: [&str; 9] = [
+    "registered",
+    "policy",
+    "signup_open",
+    "signup_closed",
+    "closed",
+    "reopened",
+    "software_registered",
+    "software_discontinued",
+    "software_resumed",
+];
 const HEALTH: [&str; 2] = ["outage", "recovery"];
 const MAX_ATTEMPTS: i32 = 4;
 
@@ -47,12 +58,14 @@ async fn materialize_public(
     let channel =
         case_when(events::event_type.eq_any(HEALTH), "ping".into_sql::<Text>()).otherwise("news");
     let state = case_when(
-        sites::is_hidden.or(sites::is_force_hidden),
+        sites::is_hidden
+            .nullable()
+            .or(sites::is_force_hidden.nullable()),
         "skipped".into_sql::<Text>(),
     )
     .otherwise("pending");
     let rows = events::table
-        .inner_join(sites::table.on(sites::id.eq(events::site_id)))
+        .left_join(sites::table.on(sites::id.nullable().eq(events::site_id)))
         .filter(events::id.eq_any(&ids))
         .select((events::id, channel, state));
     diesel::insert_into(outbox::table)
@@ -138,7 +151,12 @@ impl Database {
                         .eq(events::created_at)
                         .and(previous.field(events::id).lt(events::id)));
                 let blocked = events::table
-                    .inner_join(previous.on(previous.field(events::site_id).eq(events::site_id)))
+                    .inner_join(
+                        previous.on(previous
+                            .field(events::site_id)
+                            .eq(events::site_id)
+                            .or(previous.field(events::software_id).eq(events::software_id))),
+                    )
                     .inner_join(
                         older.on(older.field(outbox::event_id).eq(previous.field(events::id))),
                     )
@@ -197,26 +215,45 @@ impl Database {
         let ping = outbox::channel
             .eq("ping")
             .and(events::event_type.eq_any(HEALTH))
-            .and(sites::is_closed.eq(false));
+            .and(sites::is_closed.nullable().eq(false));
         let row = outbox::table
             .inner_join(events::table.on(events::id.eq(outbox::event_id)))
-            .inner_join(sites::table.on(sites::id.eq(events::site_id)))
+            .left_join(sites::table.on(sites::id.nullable().eq(events::site_id)))
+            .left_join(sw::table.on(sw::id.nullable().eq(events::software_id)))
             .filter(outbox::id.eq(delivery.id))
             .filter(outbox::lease_token.eq(delivery.lease_token))
             .filter(outbox::state.eq("running"))
             .filter(outbox::lease_until.gt(now))
-            .filter(sites::is_hidden.eq(false))
-            .filter(sites::is_force_hidden.eq(false))
+            .filter(
+                sw::id.nullable().is_not_null().or(sites::is_hidden
+                    .nullable()
+                    .eq(false)
+                    .and(sites::is_force_hidden.nullable().eq(false))),
+            )
             .filter(news.or(ping))
-            .select((outbox::channel, events::event_type, sites::domain))
-            .first::<(String, String, String)>(&mut conn)
+            .select((
+                outbox::channel,
+                events::event_type,
+                super::text_or(sites::domain.nullable(), sw::name.assume_not_null()),
+                events::outage_started_at,
+                events::recovered_at,
+            ))
+            .first::<(
+                String,
+                String,
+                String,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+            )>(&mut conn)
             .await
             .optional()?;
-        if let Some((channel, event_type, domain)) = row {
+        if let Some((channel, event_type, subject, outage_started_at, recovered_at)) = row {
             return Ok(Some(Delivery {
                 channel,
                 event_type,
-                domain,
+                subject,
+                outage_started_at,
+                recovered_at,
             }));
         }
         diesel::update(

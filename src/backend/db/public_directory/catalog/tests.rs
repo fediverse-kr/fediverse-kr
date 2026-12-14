@@ -4,6 +4,87 @@ use diesel_async::SimpleAsyncConnection;
 
 #[tokio::test]
 #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn users_rank_before_activity_and_catalog_order_across_pages() {
+    let db = fixtures::database().await;
+    let marker = format!("rank-{}", uuid::Uuid::new_v4().simple());
+    let mut conn = db.pool.get().await.unwrap();
+    diesel::sql_query("INSERT INTO catalog_software(id,name,display_name,category_tag,categories,is_featured,display_order,inserted_at,updated_at)
+        SELECT -abs(hashtextextended($1||n::text,21)), $1||lpad(n::text,2,'0'), 'Review tool', $1, ARRAY[CASE WHEN n%2=0 THEN $1 ELSE $1||'-odd' END],false,n,now(),now() FROM generate_series(1,28) n")
+        .bind::<Text,_>(&marker).execute(&mut conn).await.unwrap();
+    diesel::sql_query("INSERT INTO directory_sites(id,domain,is_hidden,is_force_hidden,is_closed)
+        SELECT gen_random_uuid(), $1||'-'||n||'.example.org',n=30,n=31,n=32 FROM generate_series(1,33) n")
+        .bind::<Text,_>(&marker).execute(&mut conn).await.unwrap();
+    diesel::sql_query("INSERT INTO directory_observations(site_id,software,user_count,active_user_count,is_alive,checked_at)
+        SELECT id, upper($1)||lpad((CASE WHEN n=29 THEN 27 WHEN n>29 THEN 1 ELSE n END)::text,2,'0'),
+          CASE WHEN n IN (1,2) THEN NULL WHEN n=3 THEN 0 WHEN n=26 THEN 100 WHEN n IN (27,29) THEN 60 WHEN n>29 THEN 999999 ELSE 10 END,
+          CASE WHEN n=26 THEN 99 WHEN n=25 THEN 6 ELSE 5 END, n<>29, now()
+        FROM generate_series(1,32) n JOIN directory_sites ON domain=$1||'-'||n||'.example.org'")
+        .bind::<Text,_>(&marker).execute(&mut conn).await.unwrap();
+    drop(conn);
+
+    let mut query = CatalogQuery {
+        query: marker.clone(),
+        ..Default::default()
+    };
+    let expected: Vec<_> = [27, 26, 25]
+        .into_iter()
+        .chain(4..25)
+        .chain([28, 3, 1, 2])
+        .map(|n| format!("{marker}{n:02}"))
+        .collect();
+    for (page, expected) in expected.chunks(SOFTWARE_PAGE_SIZE).enumerate() {
+        query.page = page as u32;
+        let result = db.search_catalog(&query).await.unwrap();
+        assert_eq!(result.total, 28);
+        assert_eq!(result.has_next, page == 0);
+        assert_eq!(
+            result
+                .software
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    query.page = 0;
+    query.category = marker.clone();
+    let names = |page: CatalogPage| {
+        page.software
+            .into_iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(db.search_catalog(&query).await.unwrap()),
+        std::iter::once(26)
+            .chain((4..=24).step_by(2))
+            .chain([28, 2])
+            .map(|n| format!("{marker}{n:02}"))
+            .collect::<Vec<_>>()
+    );
+    query.sort = CatalogSort::Catalog;
+    assert_eq!(
+        names(db.search_catalog(&query).await.unwrap()),
+        (2..=28)
+            .step_by(2)
+            .map(|n| format!("{marker}{n:02}"))
+            .collect::<Vec<_>>()
+    );
+    let mut conn = db.pool.get().await.unwrap();
+    diesel::sql_query("DELETE FROM catalog_software WHERE strpos(name,$1)=1")
+        .bind::<Text, _>(&marker)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    diesel::sql_query("DELETE FROM directory_sites WHERE strpos(domain,$1)=1")
+        .bind::<Text, _>(&marker)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
 async fn catalog_search_reaches_beyond_old_caps_with_stable_pages_and_real_labels() {
     let db = fixtures::database().await;
     let marker = format!("catalog-{}", uuid::Uuid::new_v4().simple());

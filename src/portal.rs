@@ -121,7 +121,7 @@ pub fn Shell() -> Element {
                     strong { "fediverse.kr 소식" }
                     p { "내 서버에서 아래 주소를 검색해 팔로우하세요." }
                 }
-                for (account, label) in [("notice", "운영 공지"), ("news", "서버 등록·변경"), ("ping", "장애·복구")] {
+                for (account, label) in [("notice", "운영 공지"), ("news", "서버·소프트웨어 소식"), ("ping", "장애·복구")] {
                     a { href: "https://ap.fediverse.kr/users/{account}", rel: "noreferrer",
                         strong { "{label}" }
                         span { "@{account}@ap.fediverse.kr" }
@@ -352,7 +352,7 @@ mod tests {
             );
             for (account, label) in [
                 ("notice", "운영 공지"),
-                ("news", "서버 등록·변경"),
+                ("news", "서버·소프트웨어 소식"),
                 ("ping", "장애·복구"),
             ] {
                 assert!(

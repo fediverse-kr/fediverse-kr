@@ -242,7 +242,18 @@ mod tests {
             (Bot::Ping, Some("recovery")),
         ] {
             let text = kind
-                .map(|k| crate::backend::alerts::message(k, "probe.example.org").unwrap())
+                .map(|kind| {
+                    use crate::backend::alerts::Delivery;
+                    Delivery {
+                        channel: "ping".into(),
+                        event_type: kind.into(),
+                        subject: "probe.example.org".into(),
+                        outage_started_at: Some("2026-12-14T05:10:00Z".parse().unwrap()),
+                        recovered_at: Some("2026-12-14T05:45:00Z".parse().unwrap()),
+                    }
+                    .message()
+                    .unwrap()
+                })
                 .unwrap_or_else(|| "OAuth 연동 확인".to_string());
             let token = std::env::var(format!("TEST_{}", bot.identity().1)).unwrap();
             let c = Sender {

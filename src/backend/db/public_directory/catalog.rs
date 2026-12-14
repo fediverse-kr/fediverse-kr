@@ -1,6 +1,6 @@
 use super::*;
 use crate::directory::catalog::{
-    CatalogPage, CatalogQuery, CategoryPage, CATEGORY_PAGE_SIZE, SOFTWARE_PAGE_SIZE,
+    CatalogPage, CatalogQuery, CatalogSort, CategoryPage, CATEGORY_PAGE_SIZE, SOFTWARE_PAGE_SIZE,
 };
 
 use crate::backend::db::{
@@ -11,6 +11,7 @@ use crate::backend::db::{
 use diesel::{
     dsl::{cardinality, exists, sql, IntoBoxed, LeftJoin},
     pg::Pg,
+    sql_types::Numeric,
 };
 use diesel_async::AsyncPgConnection;
 
@@ -43,6 +44,15 @@ pub(super) async fn software_rows(
     conn: &mut AsyncPgConnection,
     rows: SoftwareQuery<'_>,
 ) -> diesel::QueryResult<Vec<SoftwareRow>> {
+    // Editorial ordering still governs the overview, detail and explicit catalog order.
+    load_software_rows(conn, rows, CatalogSort::Catalog).await
+}
+
+async fn load_software_rows(
+    conn: &mut AsyncPgConnection,
+    rows: SoftwareQuery<'_>,
+    sort: CatalogSort,
+) -> diesel::QueryResult<Vec<SoftwareRow>> {
     let logo = files::table
         .filter(files::object_key.nullable().eq(sw::logo_key))
         .filter(
@@ -68,7 +78,7 @@ pub(super) async fn software_rows(
     let features = sql::<Array<Text>>(
         "ARRAY(SELECT left(v,300) FROM unnest(catalog_software.features) v WHERE v IS NOT NULL LIMIT 32)",
     );
-    rows.select((
+    let rows = rows.select((
         exists(logo),
         exists(header),
         revision_or_zero(state::revision.nullable(), 0_i64),
@@ -83,10 +93,29 @@ pub(super) async fn software_rows(
         features,
         left_text(sw::website_url.assume_not_null(), 2048).nullable(),
         left_text(sw::tech_stack.assume_not_null(), 1000).nullable(),
-    ))
-    .order((sw::display_order, lower(sw::display_name), sw::name))
-    .load(conn)
-    .await
+    ));
+    let catalog_order = (sw::display_order, lower(sw::display_name), sw::name);
+    let rows = if sort == CatalogSort::Popular {
+        // NodeInfo account totals and activeMonth, not instance counts, and
+        // never sum forks into their family. Retain the last collected counts
+        // through short outages; closed/hidden sites do not contribute.
+        // SUM(bigint) is numeric in PostgreSQL and preserves NULL for no sample.
+        let total = sql::<Nullable<Numeric>>(
+            "(SELECT SUM(o.user_count) FROM directory_observations o JOIN directory_sites s ON s.id=o.site_id
+               WHERE lower(o.software)=lower(catalog_software.name) AND o.user_count>=0
+                 AND NOT s.is_hidden AND NOT s.is_force_hidden AND NOT s.is_closed)",
+        );
+        let active = sql::<Nullable<Numeric>>(
+            "(SELECT SUM(o.active_user_count) FROM directory_observations o JOIN directory_sites s ON s.id=o.site_id
+               WHERE lower(o.software)=lower(catalog_software.name) AND o.active_user_count>=0
+                 AND NOT s.is_hidden AND NOT s.is_force_hidden AND NOT s.is_closed)",
+        );
+        rows.order((total.desc().nulls_last(), active.desc().nulls_last()))
+            .then_order_by(catalog_order)
+    } else {
+        rows.order(catalog_order)
+    };
+    rows.load(conn).await
 }
 
 impl From<CategoryRow> for Category {
@@ -111,7 +140,7 @@ impl Database {
                 let page = matching(query)
                     .limit(SOFTWARE_PAGE_SIZE as i64)
                     .offset(i64::from(query.page) * SOFTWARE_PAGE_SIZE as i64);
-                let software = software_rows(conn, page).await?;
+                let software = load_software_rows(conn, page, query.sort).await?;
                 let kinds_total = kinds::table.count().get_result::<i64>(conn).await?;
                 let categories = category_rows(
                     conn,

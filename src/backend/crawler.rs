@@ -1,9 +1,12 @@
 //! Bounded unsigned public-site reads. Authentication remains AP-only and signed.
 use super::{
     directory::{canonical_domain, CrawlJob, Icon, NodeInfo, Observation},
-    federation::transport::{pinned_request, safe_url},
+    federation::{
+        transport::{pinned_request, safe_url},
+        FederationError,
+    },
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -16,7 +19,8 @@ use url::Url;
 
 pub const PAGE_LIMIT: usize = 256 * 1024;
 pub const ICON_LIMIT: usize = 512 * 1024;
-pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, &'static str>> + Send + 'a>>;
+pub type FetchFuture<'a, T = Reply> =
+    Pin<Box<dyn Future<Output = Result<T, &'static str>> + Send + 'a>>;
 #[derive(Clone, Debug)]
 pub struct Reply {
     pub url: Url,
@@ -25,69 +29,101 @@ pub struct Reply {
 }
 pub trait SiteTransport: Send + Sync {
     fn get<'a>(&'a self, url: &'a Url, max_bytes: usize) -> FetchFuture<'a>;
+
+    fn root<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+        Box::pin(async move {
+            self.get(url, PAGE_LIMIT)
+                .await
+                .map(|reply| (reply, Utc::now()))
+        })
+    }
 }
 pub struct PublicHttp;
 impl SiteTransport for PublicHttp {
     fn get<'a>(&'a self, input: &'a Url, cap: usize) -> FetchFuture<'a> {
-        Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                let mut url = safe_url(input.as_str()).map_err(|_| "unsafe_url")?;
-                for redirect in 0..=3 {
-                    let request = pinned_request(reqwest::Method::GET, &url)
-                        .await
-                        .map_err(|_| "unsafe_or_unreachable_host")?;
-                    let mut response = request
-                        .header("user-agent", "fediverse.kr/2 site-directory")
-                        .header("accept", "application/json, text/html, image/*;q=0.8")
-                        .send()
-                        .await
-                        .map_err(|_| "network_error")?;
-                    let status = response.status().as_u16();
-                    if [301, 302, 303, 307, 308].contains(&status) {
-                        if redirect == 3 {
-                            return Err("redirect_limit");
-                        }
-                        let location = response
-                            .headers()
-                            .get("location")
-                            .and_then(|v| v.to_str().ok())
-                            .ok_or("invalid_redirect")?;
-                        url =
-                            safe_url(url.join(location).map_err(|_| "invalid_redirect")?.as_str())
-                                .map_err(|_| "unsafe_redirect")?;
-                        continue;
-                    }
-                    // Health is the HTTP response, not whether its page body fits.
-                    let mut body = Ok(Vec::new());
-                    if response.content_length().is_some_and(|n| n > cap as u64) {
-                        body = Err("body_too_large");
-                    } else {
-                        loop {
-                            match response.chunk().await {
-                                Ok(Some(chunk)) => {
-                                    let bytes = body.as_mut().expect("body read not failed");
-                                    if bytes.len().saturating_add(chunk.len()) > cap {
-                                        body = Err("body_too_large");
-                                        break;
-                                    }
-                                    bytes.extend_from_slice(&chunk);
-                                }
-                                Ok(None) => break,
-                                Err(_) => {
-                                    body = Err("body_read_error");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    return Ok(Reply { url, status, body });
-                }
-                Err("redirect_limit")
-            })
-            .await
-            .map_err(|_| "request_timeout")?
-        })
+        Box::pin(async move { fetch(input, cap, false).await.map(|(reply, _)| reply) })
     }
+
+    fn root<'a>(&'a self, input: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+        Box::pin(fetch(input, PAGE_LIMIT, true))
+    }
+}
+
+async fn fetch(
+    input: &Url,
+    cap: usize,
+    root: bool,
+) -> Result<(Reply, DateTime<Utc>), &'static str> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::time::timeout_at(deadline, async {
+        let mut url = safe_url(input.as_str()).map_err(|_| "unsafe_url")?;
+        for redirect in 0..=3 {
+            let request =
+                pinned_request(reqwest::Method::GET, &url)
+                    .await
+                    .map_err(|e| match e {
+                        FederationError::UnsafeUrl | FederationError::UnsafeAddress => {
+                            "unsafe_host"
+                        }
+                        _ => "unreachable_host",
+                    })?;
+            let mut response = request
+                .header("user-agent", "fediverse.kr/2 site-directory")
+                .header("accept", "application/json, text/html, image/*;q=0.8")
+                .send()
+                .await
+                .map_err(|_| "network_error")?;
+            let status = response.status().as_u16();
+            if [301, 302, 303, 307, 308].contains(&status) {
+                if redirect == 3 {
+                    return Err("redirect_limit");
+                }
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("invalid_redirect")?;
+                url = safe_url(url.join(location).map_err(|_| "invalid_redirect")?.as_str())
+                    .map_err(|_| "unsafe_redirect")?;
+                continue;
+            }
+            let checked_at = Utc::now();
+            if root
+                && (status == 429
+                    || (status == 503 && response.headers().contains_key("retry-after")))
+            {
+                return Err("upstream_backoff");
+            }
+            // Health is established by headers, not by optional HTML.
+            let body = if root && !(200..400).contains(&status) {
+                Ok(Vec::new())
+            } else if root {
+                tokio::time::timeout_at(deadline, read_body(&mut response, cap))
+                    .await
+                    .unwrap_or(Err("body_read_timeout"))
+            } else {
+                read_body(&mut response, cap).await
+            };
+            return Ok((Reply { url, status, body }, checked_at));
+        }
+        Err("redirect_limit")
+    })
+    .await
+    .map_err(|_| "request_timeout")?
+}
+
+async fn read_body(response: &mut reqwest::Response, cap: usize) -> Result<Vec<u8>, &'static str> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err("body_too_large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "body_read_error")? {
+        if bytes.len().saturating_add(chunk.len()) > cap {
+            return Err("body_too_large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 fn json(reply: Reply) -> Result<Value, &'static str> {
     if reply.status != 200 {
@@ -494,31 +530,115 @@ pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
         _ => None, // SVG requires the separate bounded XML + sandbox path.
     }
 }
-pub async fn collect<T: SiteTransport>(transport: &T, job: &CrawlJob) -> Observation {
+const RECHECKS: usize = 2;
+const RECHECK_DELAY: Duration = Duration::from_secs(2);
+
+fn observation_gap(result: &Observation) -> Option<&'static str> {
+    match (result.status, result.health_error.as_deref()) {
+        (Some(429), _) | (_, Some("upstream_backoff")) => Some("upstream_backoff"),
+        (
+            _,
+            Some(
+                "invalid_domain" | "unsafe_url" | "unsafe_host" | "unsafe_redirect"
+                | "invalid_redirect" | "redirect_limit",
+            ),
+        ) => Some("probe_policy"),
+        _ => None,
+    }
+}
+
+async fn probe<T: SiteTransport>(
+    transport: &T,
+    job: &CrawlJob,
+) -> (Observation, Option<(Url, Reply)>) {
     let Ok(domain) = canonical_domain(&job.domain) else {
-        return Observation::failed("invalid_domain");
+        return (Observation::failed("invalid_domain"), None);
     };
     let base = Url::parse(&format!("https://{domain}/")).expect("validated domain");
+    let (mut result, mut root) = root_observation(transport, &base).await;
+    if job.was_alive && !result.alive && observation_gap(&result).is_none() {
+        let first_failed_at = result.checked_at;
+        for _ in 0..RECHECKS {
+            tokio::time::sleep(RECHECK_DELAY).await;
+            (result, root) = root_observation(transport, &base).await;
+            if result.alive || observation_gap(&result).is_some() {
+                break;
+            }
+        }
+        if !result.alive && observation_gap(&result).is_none() {
+            result.first_failed_at = Some(first_failed_at);
+        }
+    }
+    (result, root.map(|root| (base, root)))
+}
+
+async fn root_observation<T: SiteTransport>(
+    transport: &T,
+    base: &Url,
+) -> (Observation, Option<Reply>) {
     let start = Instant::now();
-    let root = match transport.get(&base, PAGE_LIMIT).await {
+    let (root, checked_at) = match transport.root(base).await {
         Ok(r) => r,
-        Err(e) => return Observation::failed(e),
+        Err(e) => return (Observation::failed(e), None),
     };
-    let mut result = Observation {
+    let result = Observation {
         alive: (200..400).contains(&root.status),
         response_ms: Some(start.elapsed().as_millis().min(i32::MAX as u128) as i32),
         status: Some(i32::from(root.status)),
         health_error: None,
-        checked_at: Utc::now(),
+        checked_at,
+        first_failed_at: None,
         nodeinfo: None,
         nodeinfo_error: None,
         icon: None,
         header: None,
         icon_collection_complete: false,
     };
-    if !result.alive {
-        return result;
+    let alive = result.alive;
+    (result, alive.then_some(root))
+}
+
+pub async fn collect<T: SiteTransport>(transport: &T, job: &CrawlJob) -> Observation {
+    let (mut result, root) = probe(transport, job).await;
+    if let Some((base, root)) = root {
+        enrich(transport, job, base, root, &mut result).await;
     }
+    result
+}
+
+pub(crate) async fn collect_scheduled<T: SiteTransport>(
+    transport: &T,
+    job: &CrawlJob,
+    budget: Duration,
+) -> Result<Observation, &'static str> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let (mut result, root) = tokio::time::timeout_at(deadline, probe(transport, job))
+        .await
+        .map_err(|_| "collection_timeout")?;
+    if let Some(error) = observation_gap(&result) {
+        return Err(error);
+    }
+    if let Some((base, root)) = root {
+        if tokio::time::timeout_at(deadline, enrich(transport, job, base, root, &mut result))
+            .await
+            .is_err()
+        {
+            // A confirmed HTTP response must survive a metadata/icon collection timeout.
+            result
+                .nodeinfo_error
+                .get_or_insert_with(|| "collection_timeout".to_owned());
+        }
+    }
+    Ok(result)
+}
+
+async fn enrich<T: SiteTransport>(
+    transport: &T,
+    job: &CrawlJob,
+    base: Url,
+    root: Reply,
+    result: &mut Observation,
+) {
     match nodeinfo(transport, &base).await {
         Ok(info) => result.nodeinfo = Some(info),
         Err(e) => result.nodeinfo_error = Some(e.to_owned()),
@@ -552,7 +672,6 @@ pub async fn collect<T: SiteTransport>(transport: &T, job: &CrawlJob) -> Observa
             best_icon(transport, links.icons, links.site_images, fallback).await;
         result.icon_collection_complete = true;
     }
-    result
 }
 
 #[cfg(test)]
@@ -573,6 +692,8 @@ mod tests {
             domain: "social.example.com".into(),
             lease_token: uuid::Uuid::new_v4(),
             needs_icon: false,
+            was_alive: false,
+            lease_until: None,
         }
     }
     fn valid_png() -> Vec<u8> {
@@ -583,6 +704,68 @@ mod tests {
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+    struct RootSequence(
+        pub std::sync::Mutex<std::collections::VecDeque<Result<u16, &'static str>>>,
+    );
+    impl SiteTransport for RootSequence {
+        fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
+            Box::pin(async move {
+                if url.path() != "/" {
+                    return Err("no_nodeinfo_link");
+                }
+                let status = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected root probe")?;
+                Ok(Reply {
+                    url: url.clone(),
+                    status,
+                    body: Ok(vec![]),
+                })
+            })
+        }
+    }
+    #[tokio::test]
+    async fn transient_root_failure_does_not_become_an_outage() {
+        let transport = RootSequence(std::sync::Mutex::new(
+            [Err("network_error"), Ok(200)].into(),
+        ));
+        let mut job = job();
+        job.was_alive = true;
+        assert!(
+            collect_scheduled(&transport, &job, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .alive
+        );
+        assert!(transport.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn metadata_deadline_does_not_discard_a_confirmed_response() {
+        struct SlowMetadata;
+        impl SiteTransport for SlowMetadata {
+            fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
+                Box::pin(async move {
+                    if url.path() != "/" {
+                        return std::future::pending().await;
+                    }
+                    Ok(Reply {
+                        url: url.clone(),
+                        status: 200,
+                        body: Ok(vec![]),
+                    })
+                })
+            }
+        }
+        let result = collect_scheduled(&SlowMetadata, &job(), Duration::from_millis(30))
+            .await
+            .unwrap();
+        assert!(result.alive);
+        assert_eq!(result.nodeinfo_error.as_deref(), Some("collection_timeout"));
     }
     #[test]
     fn missing_or_malformed_values_are_unknown_not_zero_or_false() {

@@ -80,6 +80,7 @@ pub struct Software {
 #[serde(rename_all = "snake_case")]
 pub enum DevelopmentStatus {
     Discontinued,
+    Resumed,
     Renamed,
     Uncertain,
 }
@@ -87,6 +88,7 @@ impl DevelopmentStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Discontinued => "개발 중단",
+            Self::Resumed => "개발 재개",
             Self::Renamed => "이전 이름",
             Self::Uncertain => "유지보수 확인 필요",
         }

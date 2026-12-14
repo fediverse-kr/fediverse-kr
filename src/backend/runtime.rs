@@ -3,9 +3,9 @@
 use super::federation::http_signature::RsaHttpSigner;
 use super::{
     alerts,
-    crawler::{self, PublicHttp},
-    db::Database,
-    directory::Observation,
+    crawler::{self, PublicHttp, SiteTransport},
+    db::{Database, StoreError},
+    directory::CrawlJob,
     storage::ObjectStore,
 };
 use std::{future::Future, sync::Arc, time::Duration};
@@ -204,13 +204,32 @@ async fn worker(db: Database, mut stop: watch::Receiver<bool>) {
         if *stop.borrow() {
             return;
         }
-        let result =
-            tokio::time::timeout(Duration::from_secs(60), crawler::collect(&PublicHttp, &job))
-                .await
-                .unwrap_or_else(|_| Observation::failed("collection_timeout"));
-        if db.finish_site(&job, &result).await.is_err() {
+        if check_site(&db, &PublicHttp, &job, Duration::from_secs(60))
+            .await
+            .is_err()
+        {
             return;
         }
+    }
+}
+
+pub(crate) async fn check_site<T: SiteTransport>(
+    db: &Database,
+    transport: &T,
+    job: &CrawlJob,
+    budget: Duration,
+) -> Result<bool, StoreError> {
+    let remaining = job
+        .lease_until
+        .and_then(|until| (until - chrono::Utc::now()).to_std().ok())
+        .unwrap_or_default();
+    let budget = budget.min(remaining);
+    if budget.is_zero() {
+        return Ok(false);
+    }
+    match crawler::collect_scheduled(transport, job, budget).await {
+        Ok(result) => db.finish_site(job, &result).await,
+        Err(error) => db.finish_site_without_observation(job, error).await,
     }
 }
 pub async fn shutdown_signal() {

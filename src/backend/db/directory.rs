@@ -133,6 +133,8 @@ pub(super) async fn store_observation(
         observations::status_code.eq(result.status),
         observations::health_error.eq(&result.health_error),
         observations::checked_at.eq(result.checked_at),
+        observations::outage_started_at
+            .eq((!result.alive).then(|| result.first_failed_at.unwrap_or(result.checked_at))),
         observations::nodeinfo_error.eq(&result.nodeinfo_error),
     );
     diesel::insert_into(observations::table)
@@ -383,6 +385,7 @@ mod tests {
             status: Some(200),
             health_error: None,
             checked_at: Utc::now(),
+            first_failed_at: None,
             nodeinfo: Some(NodeInfo {
                 name: Some("remote name".into()),
                 description: Some("remote description".into()),
@@ -825,6 +828,11 @@ impl Database {
                 let needs_icon = jobs::owner_requested.or(exists(
                     site.filter(sites::icon_collection_version.lt(2_i16)),
                 ));
+                let was_alive = exists(
+                    observations::table
+                        .filter(observations::site_id.eq(jobs::site_id))
+                        .filter(observations::is_alive),
+                );
                 let claim = diesel::update(jobs::table.filter(jobs::id.nullable().eq(ready)))
                     .set((
                         jobs::state.eq("running"),
@@ -833,17 +841,35 @@ impl Database {
                         jobs::lease_until
                             .eq((now.into_sql::<Timestamptz>() + 2.minutes()).nullable()),
                     ))
-                    .returning((jobs::id, jobs::site_id, domain, needs_icon))
-                    .get_result::<(Uuid, Uuid, String, bool)>(conn)
+                    .returning((
+                        jobs::id,
+                        jobs::site_id,
+                        domain,
+                        needs_icon,
+                        was_alive,
+                        jobs::lease_until.assume_not_null(),
+                    ))
+                    .get_result::<(
+                        Uuid,
+                        Uuid,
+                        String,
+                        bool,
+                        bool,
+                        chrono::DateTime<chrono::Utc>,
+                    )>(conn)
                     .await
                     .optional()?;
-                Ok(claim.map(|(id, site_id, domain, needs_icon)| CrawlJob {
-                    id,
-                    site_id,
-                    domain,
-                    lease_token: token,
-                    needs_icon,
-                }))
+                Ok(claim.map(
+                    |(id, site_id, domain, needs_icon, was_alive, lease_until)| CrawlJob {
+                        id,
+                        site_id,
+                        domain,
+                        lease_token: token,
+                        needs_icon,
+                        was_alive,
+                        lease_until: Some(lease_until),
+                    },
+                ))
             })
             .await
     }
@@ -852,6 +878,22 @@ impl Database {
         &self,
         job: &CrawlJob,
         result: &Observation,
+    ) -> Result<bool, StoreError> {
+        self.finish_site_result(job, Ok(result)).await
+    }
+
+    pub async fn finish_site_without_observation(
+        &self,
+        job: &CrawlJob,
+        error: &'static str,
+    ) -> Result<bool, StoreError> {
+        self.finish_site_result(job, Err(error)).await
+    }
+
+    async fn finish_site_result(
+        &self,
+        job: &CrawlJob,
+        result: Result<&Observation, &'static str>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
         (&mut *conn)
@@ -875,7 +917,10 @@ impl Database {
                     .filter(jobs::site_id.eq(job.site_id))
                     .filter(jobs::state.eq("running"))
                     .filter(jobs::lease_token.eq(Some(job.lease_token)))
-                    .filter(jobs::lease_until.gt(now))
+                    .filter(
+                        jobs::lease_until
+                            .gt(diesel::dsl::sql::<Timestamptz>("clock_timestamp()").nullable()),
+                    )
                     .for_update()
                     .select(jobs::owner_requested)
                     .first::<bool>(conn)
@@ -887,7 +932,7 @@ impl Database {
                 // Explicit owner requests may inspect a closed site once; they
                 // never reopen it or enable automatic periodic collection.
                 let usable = (!closed || owner_requested) && domain == job.domain;
-                if usable {
+                if let (true, Ok(result)) = (usable, result) {
                     let icon_collection_complete =
                         job.needs_icon && result.icon_collection_complete;
                     store_observation(
@@ -907,10 +952,13 @@ impl Database {
                         jobs::lease_until.eq(None::<chrono::DateTime<chrono::Utc>>),
                         jobs::completed_at.eq(Some(chrono::Utc::now())),
                         jobs::last_error.eq(if usable {
-                            result
-                                .health_error
-                                .as_deref()
-                                .or(result.nodeinfo_error.as_deref())
+                            match result {
+                                Ok(result) => result
+                                    .health_error
+                                    .as_deref()
+                                    .or(result.nodeinfo_error.as_deref()),
+                                Err(error) => Some(error),
+                            }
                         } else {
                             Some("site_changed_or_closed")
                         }),

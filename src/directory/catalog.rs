@@ -4,10 +4,18 @@ use serde::{Deserialize, Serialize};
 pub const SOFTWARE_PAGE_SIZE: usize = 24;
 pub const CATEGORY_PAGE_SIZE: usize = 12;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogSort {
+    #[default]
+    Popular,
+    Catalog,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogQuery {
     pub query: String,
     pub category: String,
+    pub sort: CatalogSort,
     pub page: u32,
     pub kind_page: u32,
     pub invalid: bool,
@@ -43,6 +51,13 @@ impl CatalogQuery {
             match key.as_ref() {
                 "q" => result.query = value.into_owned(),
                 "cat" => result.category = value.into_owned(),
+                "sort" => {
+                    result.sort = match value.as_ref() {
+                        "popular" => CatalogSort::Popular,
+                        "catalog" => CatalogSort::Catalog,
+                        _ => return Err("정렬 기준을 확인해 주세요."),
+                    };
+                }
                 "page" | "kind_page" => {
                     let page = value
                         .parse::<u32>()
@@ -89,6 +104,9 @@ impl std::fmt::Display for CatalogQuery {
         }
         if !self.category.is_empty() {
             query.append_pair("cat", &self.category);
+        }
+        if self.sort == CatalogSort::Catalog {
+            query.append_pair("sort", "catalog");
         }
         if self.page > 0 {
             query.append_pair("page", &self.page.saturating_add(1).to_string());

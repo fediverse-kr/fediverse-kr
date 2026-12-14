@@ -210,6 +210,8 @@ async fn site_delete_removes_only_target_runtime_rows_retains_reports_and_fences
         domain: f.domain.clone(),
         lease_token: lease,
         needs_icon: false,
+        was_alive: false,
+        lease_until: None,
     };
     let result = Observation {
         alive: true,
@@ -217,6 +219,7 @@ async fn site_delete_removes_only_target_runtime_rows_retains_reports_and_fences
         status: None,
         health_error: None,
         checked_at: Utc::now(),
+        first_failed_at: None,
         nodeinfo: None,
         nodeinfo_error: None,
         icon: None,

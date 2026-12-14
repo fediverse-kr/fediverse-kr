@@ -14,7 +14,9 @@
 - 이름/식별자에 대한 대소문자 무시 리터럴 부분 검색이다. `%`, `_`, `+`는 wildcard가 아니다.
   종류는 정확히 일치시킨다. 옛 빈 `categories`의 `category_tag` 대체도 유지한다.
 - Diesel adapter의 read-only repeatable-read 트랜잭션에서 결과 수·카드·종류·표시 이름을
-  읽는다. 정렬은 `display_order, lower(display_name), name`으로 동률에도 확정적이다.
+  읽는다. 기본은 공개된 운영 서버의 소프트웨어별 사용자 수 합계가 많은 순이다.
+  동률이면 월간 활성 사용자 수를 비교하고, 집계값이 없으면 뒤에 둔다.
+  그래도 같거나 `sort=catalog`를 고르면 `display_order, lower(display_name), name` 순이다.
   페이지 간 수정이 없는 경우 중복/누락이 없다. 다른 요청 사이의 신규 등록/수정까지 고정하는
   장기 스냅샷은 아니며, cursor pagination으로 가장하지 않는다.
 - 카드와 선택한 종류의 이름은 종류 페이지와 별도 조회한다. 201번째 종류를 고른 제품도

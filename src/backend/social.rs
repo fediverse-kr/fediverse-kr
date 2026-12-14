@@ -290,13 +290,29 @@ mod tests {
             )
             .await
             .unwrap();
-            // The HTML representation wraps bare domains in links.
             let expected = if target.is_some() {
                 format!("@ping {text}")
             } else {
                 text
             };
-            assert_eq!(received["pleroma"]["content"]["text/plain"], expected);
+            // Akkoma drops <br/> in text/plain. Check the visible lines in HTML
+            // without adding link targets to auto-linked domains.
+            if kind.is_some() {
+                let rendered = html2text::from_read_with_decorator(
+                    received["content"].as_str().unwrap().as_bytes(),
+                    8_000,
+                    html2text::render::TrivialDecorator::new(),
+                )
+                .unwrap();
+                assert_eq!(
+                    rendered.lines().collect::<Vec<_>>(),
+                    expected.lines().collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                received["pleroma"]["content"]["text/plain"],
+                expected.replace('\n', "")
+            );
             assert_eq!(received["account"]["acct"], bot.identity().0);
             assert_eq!(
                 client.get(url).send().await.unwrap().status().as_u16(),

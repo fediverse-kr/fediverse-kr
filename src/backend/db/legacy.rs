@@ -22,7 +22,7 @@ use diesel::{
     sql_types::{BigInt, Bool, Nullable, Text},
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
-use rsa::{pkcs8::DecodePublicKey, RsaPublicKey};
+use rsa::{pkcs8::DecodePublicKey, PublicKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub(super) mod activation;
@@ -664,13 +664,13 @@ async fn validate_key(conn: &mut AsyncPgConnection) -> Result<(), Error> {
         let public = v["public_key_pem"].as_str().ok_or(Error::SigningKey)?;
         let signer = RsaHttpSigner::from_pem("https://fediverse.kr/actor#main-key".into(), private)
             .map_err(|_| Error::SigningKey)?;
-        let derived = RsaPublicKey::from_public_key_pem(
+        let derived = PublicKey::from_public_key_pem(
             &signer.public_key_pem().map_err(|_| Error::SigningKey)?,
         )
         .map_err(|_| Error::SigningKey)?;
         // Match the private-key parser's Phoenix compatibility without
         // rewriting the retained source value.
-        let supplied = RsaPublicKey::from_public_key_pem(public.trim_end_matches(['\r', '\n']))
+        let supplied = PublicKey::from_public_key_pem(public.trim_end_matches(['\r', '\n']))
             .map_err(|_| Error::SigningKey)?;
         if derived != supplied {
             return Err(Error::SigningKey);

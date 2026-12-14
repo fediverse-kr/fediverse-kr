@@ -933,7 +933,7 @@ impl Database {
         }
         let pem = tokio::task::spawn_blocking(|| {
             use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-            rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
+            rsa::PrivateKey::new(&mut rand10::rngs::SysRng, 2048)
                 .map_err(|_| StoreError)?
                 .to_pkcs8_pem(LineEnding::LF)
                 .map(|v| v.to_string())

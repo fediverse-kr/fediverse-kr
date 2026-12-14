@@ -8,7 +8,7 @@ use rsa::{
     pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding},
     signature::{SignatureEncoding, Signer},
     traits::PublicKeyParts,
-    RsaPrivateKey,
+    PrivateKey,
 };
 use sha2::Sha256;
 use url::{Host, Url};
@@ -33,7 +33,7 @@ pub trait ActivityRequestSigner: Send + Sync {
 }
 pub struct RsaHttpSigner {
     key_id: String,
-    key: RsaPrivateKey,
+    key: PrivateKey,
 }
 impl RsaHttpSigner {
     pub fn from_pem(key_id: String, pem: &str) -> Result<Self, FederationError> {
@@ -44,12 +44,12 @@ impl RsaHttpSigner {
         // Some Phoenix-generated records have an extra terminal line ending.
         // Normalize only the parsing view; the retained PEM stays byte-identical.
         let parse_pem = pem.trim_end_matches(['\r', '\n']);
-        let key = RsaPrivateKey::from_pkcs8_pem(parse_pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(parse_pem))
+        let key = PrivateKey::from_pkcs8_pem(parse_pem)
+            .or_else(|_| PrivateKey::from_pkcs1_pem(parse_pem))
             .map_err(|_| FederationError::InvalidSigningKey)?;
         key.validate()
             .map_err(|_| FederationError::InvalidSigningKey)?;
-        if key.n().bits() < 2048 || key.n().bits() > 4096 {
+        if key.n().bit_width() < 2048 || key.n().bit_width() > 4096 {
             return Err(FederationError::InvalidSigningKey);
         }
         Ok(Self { key_id, key })
@@ -102,7 +102,9 @@ impl RequestSigner for RsaHttpSigner {
             None => url.path().to_owned(),
         };
         let signing_string = format!("(request-target): get {target}\nhost: {host}\ndate: {date}");
-        let signature = SigningKey::<Sha256>::new(self.key.clone()).sign(signing_string.as_bytes());
+        let signature = SigningKey::<Sha256>::new(self.key.clone())
+            .try_sign(signing_string.as_bytes())
+            .map_err(|_| FederationError::InvalidSigningKey)?;
         let encoded = STANDARD.encode(signature.to_bytes());
         Ok(vec![("host".into(), host.into()), ("date".into(), date),
             ("signature".into(), format!("keyId=\"{}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date\",signature=\"{encoded}\"", self.key_id))])
@@ -135,7 +137,9 @@ impl ActivityRequestSigner for RsaHttpSigner {
         let digest = format!("SHA-256={}", STANDARD.encode(Sha256::digest(body)));
         let content_type = "application/activity+json";
         let signed = format!("(request-target): post {target}\nhost: {host}\ndate: {date}\ndigest: {digest}\ncontent-type: {content_type}");
-        let signature = SigningKey::<Sha256>::new(self.key.clone()).sign(signed.as_bytes());
+        let signature = SigningKey::<Sha256>::new(self.key.clone())
+            .try_sign(signed.as_bytes())
+            .map_err(|_| FederationError::InvalidSigningKey)?;
         Ok(vec![
             ("host".into(), host.into()),
             ("date".into(), date),
@@ -161,7 +165,7 @@ mod tests {
     #[test]
     fn post_signature_covers_the_exact_body_destination_and_type() {
         use sha2::Digest;
-        let key = RsaPrivateKey::new(&mut StdRng::seed_from_u64(78), 2048).unwrap();
+        let key = PrivateKey::new(&mut StdRng::seed_from_u64(78), 2048).unwrap();
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let signer =
             RsaHttpSigner::from_pem("https://social.example.org/actor#key".into(), pem.as_str())
@@ -257,7 +261,7 @@ mod tests {
     #[test]
     fn generated_test_key_signs_query_and_signature_verifies() {
         // Deterministic, test-only key; never save or use for a deployed actor.
-        let private = RsaPrivateKey::new(&mut StdRng::seed_from_u64(77), 2048).unwrap();
+        let private = PrivateKey::new(&mut StdRng::seed_from_u64(77), 2048).unwrap();
         let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let signer =
             RsaHttpSigner::from_pem("https://fediverse.kr/actor#main-key".into(), pem.as_str())

@@ -116,22 +116,16 @@ pub fn Shell() -> Element {
             Outlet::<Route> {}
         }
         footer { class: "site-footer wrap",
-            nav { class: "public-feeds", aria_label: "fediverse.kr 소식",
-                div {
-                    strong { "fediverse.kr 소식" }
-                    p { "내 서버에서 아래 주소를 검색해 팔로우하세요." }
-                }
-                for (account, label) in [("notice", "운영 공지"), ("news", "서버·소프트웨어 소식"), ("ping", "장애·복구")] {
-                    a { href: "https://ap.fediverse.kr/users/{account}", rel: "noreferrer",
-                        strong { "{label}" }
-                        span { "@{account}@ap.fediverse.kr" }
-                    }
-                }
-            }
             div { class: "footer-links",
                 Link { to:Route::About{}, "fediverse.kr 소개" }
                 Link { to:Route::Apps{}, "앱으로 이용하기" }
                 Link { to:Route::Contact{}, "문의하기" }
+                button { class: "footer-feeds-toggle", r#type: "button", popovertarget: "public-feeds", "소식 받기" }
+                nav { id: "public-feeds", class: "public-feeds", popover: "auto", aria_label: "fediverse.kr 소식",
+                    for (account, label) in [("notice", "운영 공지"), ("news", "서버·소프트웨어 소식"), ("ping", "장애·복구")] {
+                        a { href: "https://ap.fediverse.kr/users/{account}", rel: "noreferrer", "{label}" }
+                    }
+                }
                 a { href: "https://github.com/fediverse-kr/fediverse-kr", "GitHub · 의견과 기여" }
             }
         }
@@ -334,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_lists_only_the_three_public_feeds() {
+    fn footer_groups_public_profiles_behind_one_news_button() {
         for path in ["/", "/start", "/start/find"] {
             let html = render_path(path);
             let footer = html
@@ -344,9 +338,17 @@ mod tests {
                 .split_once("</footer>")
                 .unwrap()
                 .0;
+            assert_eq!(footer.matches("popovertarget=\"public-feeds\"").count(), 1);
+            let feeds = footer
+                .split_once("id=\"public-feeds\"")
+                .unwrap()
+                .1
+                .split_once("</nav>")
+                .unwrap()
+                .0;
+            assert!(feeds.contains("popover=\"auto\""));
             assert_eq!(
-                footer
-                    .matches("href=\"https://ap.fediverse.kr/users/")
+                html.matches("href=\"https://ap.fediverse.kr/users/")
                     .count(),
                 3
             );
@@ -356,12 +358,9 @@ mod tests {
                 ("ping", "장애·복구"),
             ] {
                 assert!(
-                    footer.contains(&format!("href=\"https://ap.fediverse.kr/users/{account}\""))
+                    feeds.contains(&format!("href=\"https://ap.fediverse.kr/users/{account}\""))
                 );
-                assert!(
-                    footer.contains(label)
-                        && footer.contains(&format!("@{account}@ap.fediverse.kr"))
-                );
+                assert!(feeds.contains(label));
             }
             assert!(!footer.contains("@auth") && !footer.contains("/users/auth"));
         }

@@ -1,9 +1,9 @@
 use super::*;
-use rand::{rngs::StdRng, SeedableRng};
+use rand10::{rngs::StdRng, SeedableRng};
 use rsa::{
     pkcs1::EncodeRsaPrivateKey,
     pkcs8::{EncodePublicKey, LineEnding},
-    RsaPrivateKey,
+    PrivateKey,
 };
 use std::sync::OnceLock;
 mod activation;
@@ -133,7 +133,7 @@ impl Fixture {
         static KEYS: OnceLock<(String, String)> = OnceLock::new();
         let (private, public) = KEYS.get_or_init(|| {
             let mut rng = StdRng::seed_from_u64(20260913);
-            let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+            let key = PrivateKey::new(&mut rng, 2048).unwrap();
             (
                 format!("{}\n", key.to_pkcs1_pem(LineEnding::LF).unwrap().as_str()),
                 format!(
@@ -410,7 +410,7 @@ async fn foreign_key_identity_and_signing_key_errors_rollback_all_rows() {
     let mut rng = StdRng::seed_from_u64(20260915);
     let mismatched_public = format!(
         "{}\n",
-        RsaPrivateKey::new(&mut rng, 2048)
+        PrivateKey::new(&mut rng, 2048)
             .unwrap()
             .to_public_key()
             .to_public_key_pem(LineEnding::LF)

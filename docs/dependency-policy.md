@@ -22,7 +22,7 @@ python3 scripts/test-contribution-checks.py
 python3 scripts/check-contribution.py quick
 ```
 
-`quick`은 WASM(`web`)과 현재 Linux 아키텍처(`server`)를 검사하고 서버 단위 테스트와 연합 라이브러리 테스트를 실행합니다. RustSec 데이터를 갱신한 뒤 WASM과 Linux 두 아키텍처의 의존성을 검사합니다. 다른 아키텍처의 바이너리까지 실행하는 것은 아닙니다. 아래 권고가 남아 있으면 종료 코드는 0이 아닙니다.
+`quick`은 WASM(`web`)과 현재 Linux 아키텍처(`server`)를 검사하고 서버 단위 테스트와 연합 라이브러리 테스트를 실행합니다. RustSec 데이터를 갱신한 뒤 WASM과 Linux 두 아키텍처의 의존성을 검사합니다. 다른 아키텍처의 바이너리까지 실행하는 것은 아닙니다. 차단 대상 권고가 있으면 종료 코드는 0이 아닙니다.
 
 ## 격리 PostgreSQL
 
@@ -42,12 +42,12 @@ python3 scripts/check-contribution.py database
 - 라이선스는 명시한 목록만 허용합니다. 이 목록은 앱 라이선스와 별개입니다. 중복 버전은 경고하고 와일드카드 버전, OpenSSL과 native-tls 도입은 거부합니다.
 - crates.io 외에는 [Dioxus 구성 요소](https://github.com/DioxusLabs/components)의 고정 리비전 `bf007c15d0cf4d04d3181cc46cf12325aa773955`을 사용합니다.
 
-## 미해결 권고
+## 서명·시간·캐시 의존성
 
-Linux 서버의 알려진 항목입니다. 검사 통과를 위해 예외 목록에 넣지 않습니다.
+- `RUSTSEC-2023-0071`: 앱과 연합 라이브러리 모두 `rsa 0.10.0`을 사용합니다. 기존 PKCS#1·PKCS#8 키와 RSA-SHA256 서명 형식을 유지합니다.
+- `RUSTSEC-2026-0543`: 관리가 중단된 `chrono` 대신 `sad-chrono 0.5.2`를 사용합니다. Diesel, OAuth2, Dioxus도 같은 날짜·시간 타입을 사용해야 합니다.
+- `RUSTSEC-2026-0253`: Dioxus 서버의 캐시는 `lru 0.19.2`를 사용합니다.
 
-- `RUSTSEC-2026-0543` — `chrono 0.4.46` 관리 중단. 패치 버전만 바꿔서는 해결되지 않습니다.
-- `RUSTSEC-2023-0071` — `rsa 0.9.10`. 연합 요청 서명 방식을 교체하려면 호환성 검증이 필요합니다.
-- `RUSTSEC-2026-0253` — `lru 0.16.4`. 수정판 `0.18.2`는 `dioxus-server 0.7.10`의 허용 범위를 벗어납니다.
+간접 의존성이 이전 버전 범위를 요구하므로 루트 `Cargo.toml`의 `[patch.crates-io]`에서 [시간](../crates/chrono-compat/src/lib.rs)과 [캐시](../crates/lru-compat/src/lib.rs) 호환 모듈을 지정합니다. 잠금 파일에서 `+fedkr.compat`이 붙은 항목은 새 구현을 다시 내보내는 로컬 모듈입니다. 이전 버전의 코드는 포함하지 않습니다.
 
-릴리스별 판단은 해당 버전에만 적용합니다. 해결 여부는 지원하는 세 구성에서 다시 확인합니다.
+상위 패키지가 새 구현을 직접 지원하면 해당 모듈을 제거합니다. 변경할 때마다 `cargo tree --locked --no-default-features --features server`로 실제 구현 경로를 확인하고, 지원하는 세 구성에서 권고 예외 없이 검사합니다.

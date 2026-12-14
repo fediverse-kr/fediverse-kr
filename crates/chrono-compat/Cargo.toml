@@ -1,0 +1,20 @@
+[package]
+name = "chrono"
+version = "0.4.46+fedkr.compat"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Local chrono API bridge for fediverse.kr transitive dependencies"
+
+[dependencies]
+sad-chrono = { version = "=0.5.2", default-features = false }
+
+[features]
+default = ["sad-chrono/default"]
+alloc = ["sad-chrono/alloc"]
+clock = ["sad-chrono/clock"]
+std = ["sad-chrono/std"]
+now = ["sad-chrono/now"]
+serde = ["sad-chrono/serde"]
+oldtime = ["sad-chrono/oldtime"]
+wasmbind = ["sad-chrono/wasmbind"]

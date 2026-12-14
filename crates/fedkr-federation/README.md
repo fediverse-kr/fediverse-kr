@@ -41,11 +41,9 @@ cargo test --locked --offline -p fedkr-federation
 cargo test --locked --offline -p fedkr-federation --features publish
 ```
 
-## Signing advisory
+## Signing compatibility
 
-The HTTP-signature implementation uses RSA (`rsa` 0.9.10). The project
-dependency policy records RustSec advisory RUSTSEC-2023-0071 for this version,
-with no patched stable release identified there; it also notes that this
-finding alone does not establish an application exploit or quantify exposure.
-The finding is not suppressed. See the [dependency policy](../../docs/dependency-policy.md)
-for the project's review and verification requirements.
+The HTTP signer uses `rsa` 0.10.0 for RSA-SHA256 PKCS#1 v1.5 signatures.
+Existing PKCS#1 and PKCS#8 private keys remain valid. Tests cover signed GET
+queries and, with `publish`, the destination, content type and exact POST body.
+See the [dependency policy](../../docs/dependency-policy.md) for verification.

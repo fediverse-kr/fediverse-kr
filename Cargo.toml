@@ -13,6 +13,12 @@ publish = false
 members = ["crates/fedkr-federation"]
 resolver = "2"
 
+# Re-export maintained implementations for indirect users of the older APIs.
+# See docs/dependency-policy.md for the removal criteria.
+[patch.crates-io]
+chrono = { path = "crates/chrono-compat" }
+lru = { path = "crates/lru-compat" }
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
@@ -36,11 +42,12 @@ argon2 = { version = "0.5", optional = true }
 rand = { version = "0.8", optional = true }
 sha2 = { version = "0.10", features = ["oid"], optional = true }
 uuid = { version = "1", features = ["v4", "serde"], optional = true }
-chrono = { version = "0.4", features = ["serde"], optional = true }
+chrono = { package = "sad-chrono", version = "=0.5.2", features = ["serde"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"], optional = true }
 url = { version = "2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
-rsa = { version = "0.9", optional = true }
+rsa = { version = "=0.10.0", features = ["pkcs1v15"], optional = true }
+rand10 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng", "std_rng"], optional = true }
 base64 = { version = "0.22", optional = true }
 html5ever = { version = "0.35", optional = true }
 hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"], optional = true }
@@ -74,4 +81,4 @@ desktop = ["dioxus/desktop", "dep:url", "dep:base64", "dep:sha2"]
 # The feature that are only required for the mobile = ["dioxus/mobile"] build target should be optional and only enabled in the mobile = ["dioxus/mobile"] feature
 mobile = ["dioxus/mobile", "dep:url", "dep:base64", "dep:sha2"]
 # The feature that are only required for the server = ["dioxus/server"] build target should be optional and only enabled in the server = ["dioxus/server"] feature
-server = ["dioxus/server", "dep:diesel", "dep:diesel-async", "dep:diesel_migrations", "dep:dioxus-cli-config", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:argon2", "dep:rand", "dep:sha2", "dep:uuid", "dep:chrono", "dep:tokio", "dep:url", "dep:reqwest", "dep:rsa", "dep:base64", "dep:html5ever", "dep:hickory-resolver", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:image", "dep:subtle", "dep:cookie", "dep:percent-encoding", "dep:quick-xml", "dep:sanitize_html", "dep:comrak", "dep:html2text", "dep:fedkr-federation", "dep:oauth2", "dep:chacha20poly1305", "dep:semver"]
+server = ["dioxus/server", "dep:diesel", "dep:diesel-async", "dep:diesel_migrations", "dep:dioxus-cli-config", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:argon2", "dep:rand", "dep:rand10", "dep:sha2", "dep:uuid", "dep:chrono", "dep:tokio", "dep:url", "dep:reqwest", "dep:rsa", "dep:base64", "dep:html5ever", "dep:hickory-resolver", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:image", "dep:subtle", "dep:cookie", "dep:percent-encoding", "dep:quick-xml", "dep:sanitize_html", "dep:comrak", "dep:html2text", "dep:fedkr-federation", "dep:oauth2", "dep:chacha20poly1305", "dep:semver"]

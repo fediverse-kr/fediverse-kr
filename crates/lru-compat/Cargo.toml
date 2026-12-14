@@ -1,0 +1,14 @@
+[package]
+name = "lru"
+version = "0.16.4+fedkr.compat"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Local lru API bridge for fediverse.kr transitive dependencies"
+
+[dependencies]
+lru-fixed = { package = "lru", version = "=0.19.2", default-features = false }
+
+[features]
+default = ["hashbrown"]
+hashbrown = ["lru-fixed/hashbrown"]

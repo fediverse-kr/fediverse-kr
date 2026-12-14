@@ -753,6 +753,23 @@
       ]
     },
     {
+      "name": "sad-chrono",
+      "version": "0.5.2",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "docs/licenses/upstream/sad-chrono-0.5.2-LICENSE.txt",
+          "sha256": "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831",
+          "source": "https://raw.githubusercontent.com/sadco-io/sad-chrono/a40aaf72cbd71a547b0837798a0de0b9fb89751b/LICENSE.txt"
+        },
+        {
+          "path": "docs/licenses/upstream/sad-chrono-0.5.2-NOTICE.txt",
+          "sha256": "07aede88a31159e111a3c603a0dbfeea4d8de9141647b75c46dc94352d2dc80f",
+          "source": "https://raw.githubusercontent.com/sadco-io/sad-chrono/a40aaf72cbd71a547b0837798a0de0b9fb89751b/NOTICE"
+        }
+      ]
+    },
+    {
       "name": "siphasher",
       "version": "1.0.3",
       "license": "MIT",

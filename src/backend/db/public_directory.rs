@@ -141,10 +141,10 @@ const SITE_SELECT: &str = "SELECT s.domain,
     left(o.software,128) AS software,
     coalesce(nullif((SELECT c.family FROM catalog_software c WHERE lower(c.name)=lower(o.software) ORDER BY (c.name=o.software) DESC,c.name LIMIT 1),''),o.software,'') AS family,
     left(o.software_version,128) AS version,
-    s.is_closed AS closed, o.is_alive AS alive, o.registration_open,
+    s.is_closed AS closed, CASE WHEN s.health_gap_at IS NULL AND o.nodeinfo_error IS DISTINCT FROM 'nodeinfo_unavailable' AND NOT (o.is_alive IS FALSE AND coalesce(o.status_code IN (401,403,407,429,451),false)) THEN o.is_alive END AS alive, o.registration_open,
     CASE WHEN o.user_count >= 0 THEN o.user_count END AS users,
     CASE WHEN o.active_user_count >= 0 THEN o.active_user_count END AS active_users,
-    o.checked_at, o.nodeinfo_checked_at AS metadata_checked_at, o.avg_response_time_7d AS average_response_ms
+    coalesce(s.health_gap_at,o.checked_at) AS checked_at, o.nodeinfo_checked_at AS metadata_checked_at, o.avg_response_time_7d AS average_response_ms
     FROM directory_sites s LEFT JOIN directory_observations o ON o.site_id=s.id
     LEFT JOIN directory_site_details d ON d.site_id=s.id
     WHERE NOT s.is_hidden AND NOT s.is_force_hidden";

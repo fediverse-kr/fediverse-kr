@@ -34,9 +34,9 @@ fn job_kind_hint(kind: JobIssueKind) -> &'static str {
 
 fn site_issue_label(issue: &SiteIssue) -> &'static str {
     match (issue.alive, issue.nodeinfo_failed) {
-        (false, true) => "상대 서버 응답·NodeInfo 확인 실패",
+        (false, true) => "응답 확인 불가",
         (false, false) => "상대 서버 응답 실패",
-        (true, true) => "NodeInfo 확인 실패",
+        (true, true) => "응답 확인 불가",
         (true, false) => "상대 서버 확인 지연",
     }
 }

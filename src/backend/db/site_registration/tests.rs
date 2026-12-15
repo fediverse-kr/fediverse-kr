@@ -34,7 +34,7 @@ impl SiteTransport for Remote {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let body=match url.path() {
-                "/"=>b"<html>A sample server</html>".to_vec(),
+                "/"=>panic!("registration must not fetch the homepage"),
                 "/.well-known/nodeinfo"=>serde_json::to_vec(&json!({"links":[{"rel":"http://nodeinfo.diaspora.software/ns/schema/2.1","href":url.join("/nodeinfo/2.1").unwrap().as_str()}]})).unwrap(),
                 _=>serde_json::to_vec(&if self.valid {json!({"version":"2.1","software":{"name":"test-social","version":"1.2"},"openRegistrations":false,"usage":{"users":{"total":0}},"metadata":{"nodeName":"테스트 서버","nodeDescription":"<script>not markup</script>"}})}else{json!({"version":"2.1"})}).unwrap(),
             };

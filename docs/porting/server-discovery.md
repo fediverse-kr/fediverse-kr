@@ -47,7 +47,7 @@
 
 - `/api/public/server-icon/:domain`은 새 수집 결과의 `directory_icons` 캐시를 우선 읽고, 없으면 이관된 `favicons/` 매핑을 OpenDAL로 fallback한다. 브라우저가 외부 아이콘 서버에 직접 연결하거나, 요청 때 원격으로 다시 가져오지 않는다.
 - GET/HEAD 전용. 정규화된 공개 도메인, 숨김 여부, 최대 512 KiB, 저장된 MIME과 PNG/JPEG/GIF/WebP/ICO/AVIF/BMP/TIFF 바이트 식별의 일치를 다시 확인한다. SVG는 공통 `quick-xml` 검사로 단일 루트/크기/깊이/문법을 확인하고 DTD·처리 명령·HTML은 거부한다. 이는 전체 디코딩 검사나 SVG sanitizer가 아니며, 원본 바이트를 별도 이미지 응답으로만 제공한다.
-- 내장 migration 025로 DB의 허용 MIME 목록을 맞췄다. 기존 이미지 바이트는 유지하고, 새 형식의 행이 남아 있으면 downgrade를 거부한다. 이관 `favicons/` 파일 매핑이 있으면 자동 워커는 재수집하지 않지만 명시적 운영자 갱신은 허용한다.
+- 내장 migration 025로 DB의 허용 MIME 목록을 맞췄다. 기존 이미지 바이트는 유지하고, 새 형식의 행이 남아 있으면 downgrade를 거부한다. 이관 `favicons/` 파일은 보존하고, [월간 자동 갱신과 운영자 요청](diesel-and-runtime.md)으로 수집한 아이콘과 헤더는 DB에 캐시한다.
 - `nosniff`, 제한된 CSP/sandbox, same-origin resource policy, `no-store`. 숨김 이후의 새 요청은 404다. 이미 받은 이미지나 외부에서 만든 복사본을 회수한다는 뜻은 아니다.
 - 목록/상세는 같은 아이콘 컴포넌트를 사용한다. SSR에서는 이름 첫 글자를 먼저 표시하며, hydration 후 오류 이벤트가 연결된 상태에서 이미지를 로드한다. 이미지가 없거나 디코딩에 실패하면 첫 글자를 유지한다. JavaScript가 없는 경우도 이름표와 본문은 남는다.
 - 아이콘 조회·이관 파비콘 fallback·수명주기 연결은 구현했다. 옛 원격 이미지 보관소 자체의

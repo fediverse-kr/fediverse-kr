@@ -106,7 +106,8 @@ diesel::joinable!(member_sessions -> member_users (member_id));
 diesel::table! {
     directory_sites (id) {
         id -> Uuid,
-        icon_collection_version -> SmallInt, domain -> Text, name -> Nullable<Text>, description -> Nullable<Text>,
+        icon_collection_version -> SmallInt, next_image_check_at -> Timestamptz, health_gap_at -> Nullable<Timestamptz>,
+        domain -> Text, name -> Nullable<Text>, description -> Nullable<Text>,
         is_hidden -> Bool, is_force_hidden -> Bool, is_closed -> Bool,
         created_at -> Timestamptz, updated_at -> Timestamptz,
     }

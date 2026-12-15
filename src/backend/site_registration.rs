@@ -117,10 +117,12 @@ pub async fn inspect<T: SiteTransport>(
         was_alive: false,
         lease_until: None,
     };
-    let observation =
-        tokio::time::timeout(Duration::from_secs(30), crawler::collect(transport, &job))
-            .await
-            .map_err(|_| Error::Unavailable)?;
+    let observation = crawler::collect_scheduled(transport, &job, Duration::from_secs(30))
+        .await
+        .map_err(|error| match error {
+            "nodeinfo_unavailable" => Error::NotFederated,
+            _ => Error::Unavailable,
+        })?;
     if !observation.alive
         || observation
             .nodeinfo

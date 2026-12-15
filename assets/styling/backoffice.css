@@ -2,7 +2,7 @@
 .backoffice-page {
   max-width: 1240px;
   min-width: 0;
-  padding-block: 48px 88px;
+  padding-block: 32px 80px;
 }
 .backoffice-heading {
   max-width: 820px;
@@ -95,11 +95,11 @@
 }
 .backoffice-overview {
   display: grid;
-  gap: 36px;
+  gap: 24px;
 }
 .backoffice-panel {
   min-width: 0;
-  padding-bottom: 34px;
+  padding-bottom: 24px;
   border-bottom: 1px solid var(--line);
 }
 .backoffice-panel-heading {
@@ -274,18 +274,22 @@
     border-radius: 10px;
     background: var(--paper);
   }
-  .backoffice-mobile-sections > summary {
-    padding: 15px 17px;
-    cursor: pointer;
-    font-size: 16px;
-    font-weight: 700;
-  }
-  .backoffice-mobile-sections[open] > summary {
-    border-bottom: 1px solid var(--line);
-  }
   .backoffice-nav-mobile {
-    padding: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    padding: 5px;
+    gap: 2px;
   }
+  .backoffice-nav-mobile .backoffice-nav-description { display: none; }
+  .backoffice-nav-mobile .backoffice-nav-link {
+    flex: 1 0 auto;
+    min-height: 44px;
+    padding: 8px;
+    align-content: center;
+    text-align: center;
+  }
+  .backoffice-nav-mobile .backoffice-nav-label { font-size: 14px; }
+  .backoffice-nav-mobile .backoffice-nav-link.is-active { box-shadow: inset 0 -3px var(--accent); }
   .backoffice-workspace {
     display: block;
   }
@@ -327,4 +331,29 @@
   .backoffice-entry .primary-button {
     justify-self: stretch;
   }
+}
+/* Review queue: plain evidence rows, not a grid of clickable cards. */
+.backoffice-body, .backoffice-body :is(h2, h3, p, li, dd, a) { overflow-wrap: anywhere; }
+.backoffice-body :is(a, button, input, select):focus-visible,
+.backoffice-nav a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.backoffice-jump { display:flex; flex-wrap:wrap; gap: 4px 20px; margin-bottom: 24px; border-bottom: 1px solid var(--line); }
+.backoffice-jump a { display:flex; align-items:center; min-height:44px; color:var(--accent); font-weight:700; text-underline-offset:4px; }
+.backoffice-panel[id] { scroll-margin-top: 84px; }
+.backoffice-review { margin-top: 24px; }
+.backoffice-review-list { padding:0; margin: 18px 0 0; list-style:none; }
+.backoffice-review-list > li { border-top: 1px solid var(--line); padding: 16px 0; display:grid; grid-template-columns: minmax(0,1fr) auto; align-items:center; gap:16px; }
+.backoffice-review-list h3 { font-size: 18px; margin:0; }
+.backoffice-review-list p { line-height:1.65; margin:5px 0 0; word-break:keep-all; }
+.backoffice-review-list small, .backoffice-source { color:var(--muted); font-size:14px; }
+.backoffice-review-list a, .backoffice-review button { min-height:44px; display:inline-flex; align-items:center; }
+.backoffice-review button { border:1px solid var(--accent); color:var(--accent); background:var(--paper); border-radius:8px; padding:8px 14px; font:inherit; font-weight:700; cursor:pointer; }
+.backoffice-review button:disabled { opacity:.65; cursor:default; }
+.backoffice-review .backoffice-state { margin:12px 0 0; }
+@media (max-width: 600px) {
+  .backoffice-review-list > li {grid-template-columns: minmax(0,1fr); gap:4px;}
+  .backoffice-jump {gap: 0 14px; font-size:14px; margin-bottom:16px;}
+  .backoffice-mobile-sections {margin-bottom:12px;}
+  .backoffice-panel-heading .text-link, .backoffice-report-sample .text-link {display:inline-flex; align-items:center; min-height:44px;}
+  .backoffice-body .backoffice-operation-facts {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .backoffice-body .backoffice-operation-facts > div {display:grid; gap:4px; padding:10px;}
 }

@@ -13,24 +13,36 @@ use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use url::Url;
 
 // Local fixture only: no HTTP, DNS or publication transport.
-struct Roots(Mutex<VecDeque<(u16, DateTime<Utc>)>>);
-impl SiteTransport for Roots {
+struct Probes(Mutex<VecDeque<(u16, DateTime<Utc>)>>);
+impl SiteTransport for Probes {
     fn get<'a>(&'a self, _: &'a Url, _: usize) -> FetchFuture<'a> {
-        Box::pin(async { Err("no_nodeinfo_link") })
+        Box::pin(async { Err("homepage_blocked") })
     }
-    fn root<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+    fn probe<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
         Box::pin(async move {
+            if url.path() == "/.well-known/nodeinfo" {
+                let link = serde_json::json!({"links":[{"rel":"http://nodeinfo.diaspora.software/ns/schema/2.1","href":url.join("/nodeinfo/2.1").unwrap().as_str()}]});
+                return Ok((
+                    Reply {
+                        url: url.clone(),
+                        status: 200,
+                        body: Ok(link.to_string().into_bytes()),
+                    },
+                    Utc::now(),
+                ));
+            }
+            assert_eq!(url.path(), "/nodeinfo/2.1");
             let (status, at) = self
                 .0
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("extra root request");
+                .expect("extra NodeInfo request");
             Ok((
                 Reply {
                     url: url.clone(),
                     status,
-                    body: Ok(vec![]),
+                    body: Ok(br#"{"version":"2.1"}"#.to_vec()),
                 },
                 at,
             ))
@@ -53,15 +65,15 @@ async fn check(db: &Database, site: Uuid, answers: &[(u16, &str)], budget: Durat
     drop(conn);
     let job = db.claim_site().await.unwrap().unwrap();
     assert_eq!(job.id, id);
-    let roots = Roots(Mutex::new(
+    let probes = Probes(Mutex::new(
         answers
             .iter()
             .map(|(status, at)| (*status, at.parse().unwrap()))
             .collect(),
     ));
-    assert!(check_site(db, &roots, &job, budget).await.unwrap());
+    assert!(check_site(db, &probes, &job, budget).await.unwrap());
     assert!(
-        roots.0.lock().unwrap().is_empty(),
+        probes.0.lock().unwrap().is_empty(),
         "expected every scripted probe to run"
     );
     id
@@ -90,6 +102,19 @@ async fn confirmed_incident_times_survive_polling_and_outbox_retries() {
     )
     .await;
     let deferred = check(&db, site, &[(429, "2026-12-14T14:32:00Z")], normal).await;
+    let blocked = check(&db, site, &[(403, "2026-12-14T14:33:00Z")], normal).await;
+    let unknown = db.public_site(&domain).await.unwrap().unwrap();
+    assert_eq!(unknown.alive, None);
+    assert_eq!(unknown.status(), "응답 확인 불가");
+    let mut query = crate::directory::search::ServerQuery {
+        query: domain.clone(),
+        registration: "all".into(),
+        alive: "unknown".into(),
+        ..Default::default()
+    };
+    assert_eq!(db.search_sites(&query).await.unwrap().total, 1);
+    query.alive = "yes".into();
+    assert_eq!(db.search_sites(&query).await.unwrap().total, 0);
     assert!(db
         .claim_alert_delivery(false, true)
         .await
@@ -99,6 +124,7 @@ async fn confirmed_incident_times_survive_polling_and_outbox_retries() {
     for (id, error) in [
         (timed_out, "collection_timeout"),
         (deferred, "upstream_backoff"),
+        (blocked, "nodeinfo_unavailable"),
     ] {
         assert_eq!(
             jobs::table
@@ -227,6 +253,65 @@ async fn confirmed_incident_times_survive_polling_and_outbox_retries() {
         .execute(&mut db.pool.get().await.unwrap())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn blocked_checks_are_gaps_even_before_first_success_and_after_legacy_denial() {
+    let db = fixtures::database().await;
+    let budget = Duration::from_secs(30);
+    let at = Utc::now().to_rfc3339();
+    for legacy in [true, false] {
+        let domain = format!("gap-{}.example.org", Uuid::new_v4().simple());
+        let site = add_site(&db, &domain).await;
+        let mut conn = db.pool.get().await.unwrap();
+        diesel::update(sites::table.find(site))
+            .set(sites::next_image_check_at.eq(now.into_sql::<Timestamptz>() + 1.days()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        if legacy {
+            observe(&db, site, false).await;
+            diesel::update(observations::table.find(site))
+                .set(observations::status_code.eq(403))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            diesel::insert_into(health::table)
+                .values((
+                    health::site_id.eq(site),
+                    health::job_id.eq(Uuid::new_v4()),
+                    health::is_alive.eq(false),
+                    health::checked_at.eq(now),
+                    health::status_code.eq(403),
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        let prior = event_count(&db, site).await;
+        for status in [403, 200, 403, 200] {
+            check(&db, site, &[(status, &at)], budget).await;
+            let found = db.public_site(&domain).await.unwrap().unwrap();
+            assert_eq!(
+                found.status(),
+                if status == 200 {
+                    "최근 응답 확인"
+                } else {
+                    "응답 확인 불가"
+                }
+            );
+            assert_eq!(event_count(&db, site).await, prior, "no false recovery");
+        }
+        let history = db.public_health_history(&domain).await.unwrap().unwrap();
+        assert_eq!(history.checks.len(), 2);
+        assert!(history.checks.iter().all(|h| h.alive));
+        diesel::delete(sites::table.find(site))
+            .execute(&mut db.pool.get().await.unwrap())
+            .await
+            .unwrap();
+    }
 }
 
 async fn add_site(db: &Database, domain: &str) -> Uuid {

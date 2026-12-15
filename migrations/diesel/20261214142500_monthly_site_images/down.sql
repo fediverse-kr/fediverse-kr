@@ -1,0 +1,6 @@
+DROP TRIGGER directory_observations_health_alert_capture ON directory_observations;
+CREATE TRIGGER directory_observations_health_alert_capture
+AFTER UPDATE OF is_alive ON directory_observations
+FOR EACH ROW EXECUTE FUNCTION directory_capture_health_alert();
+ALTER TABLE directory_sites DROP COLUMN health_gap_at;
+ALTER TABLE directory_sites DROP COLUMN next_image_check_at;

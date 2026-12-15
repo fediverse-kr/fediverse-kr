@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     backend::{
         db::schema::{directory_icons as icons, directory_jobs as jobs},
-        directory::{Icon, NodeInfo, Observation},
+        directory::{Icon, NodeInfo, Observation, SiteImages},
     },
     directory::management::RefreshState,
 };
@@ -104,15 +104,22 @@ async fn owner_refresh_uses_durable_queue_limits_concurrency_and_keeps_closed_ed
             ..Default::default()
         }),
         nodeinfo_error: None,
+    };
+    let images = SiteImages {
         icon: Some(Icon {
             mime: "image/png",
             bytes: png(64, 64),
         }),
         header: None,
-        icon_collection_complete: true,
     };
-    assert!(!restarted.finish_site(&first, &observation).await.unwrap());
-    assert!(restarted.finish_site(&next, &observation).await.unwrap());
+    assert!(!restarted
+        .finish_site_result(&first, Ok(&observation), Some(Ok(&images)))
+        .await
+        .unwrap());
+    assert!(restarted
+        .finish_site_result(&next, Ok(&observation), Some(Ok(&images)))
+        .await
+        .unwrap());
     assert_eq!(
         db.site_refresh_status(&sa, &domain)
             .await

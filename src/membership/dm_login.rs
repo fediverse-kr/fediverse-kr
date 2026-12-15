@@ -104,7 +104,7 @@ pub fn DmLoginForm(mut pending: Signal<bool>, on_logged_in: EventHandler<Member>
         div { class: "dm-login-choice",
             h2 { "개인 메시지로 로그인하기" }
             p { class: "login-panel-help",
-                "연합 계정 주소를 입력하면 인증 봇이 개인 메시지로 일회용 코드를 보내요."
+                "연합 계정 주소를 입력하면 인증 봇이 숫자 9자리를 보내요. 5분 안에 이 브라우저에서 입력해 주세요."
             }
             aside { class: "public-auth-limitation",
                 p { "개인 메시지는 종단간 암호화가 아닐 수 있어요. 로그인 코드만 보내며, 다른 민감한 정보는 보내지 마세요." }
@@ -113,7 +113,7 @@ pub fn DmLoginForm(mut pending: Signal<bool>, on_logged_in: EventHandler<Member>
                 p { class: "membership-notice", role: "status", "지금은 DM 로그인을 사용할 수 없어요." }
             }
             if let Some(issued) = challenge() {
-                form {
+                form { method: "post",
                     class: "membership-form", aria_busy: pending(),
                     onsubmit: move |event| {
                         event.prevent_default();
@@ -144,14 +144,13 @@ pub fn DmLoginForm(mut pending: Signal<bool>, on_logged_in: EventHandler<Member>
                     h3 { "개인 메시지로 받은 코드를 입력해 주세요." }
                     p { class: "membership-hint",
                         strong { "{issued.handle}" }
-                        " 계정으로 보낸 요청입니다. 유효 기한: "
-                        time { datetime: "{issued.expires_at}", "{issued.expires_at}" }
+                        " 계정으로 보냈어요. 하이픈을 빼거나 그대로 붙여넣어도 돼요. 5번 틀리면 새 코드를 받아야 해요."
                     }
                     div { class: "membership-field",
                         label { r#for: "dm-login-code", "로그인 코드" }
                         input {
-                            id: "dm-login-code", name: "code", r#type: "text",
-                            inputmode: "text", autocomplete: "one-time-code",
+                            id: "dm-login-code", r#type: "text",
+                            inputmode: "numeric", autocomplete: "one-time-code",
                             autocapitalize: "none", spellcheck: false,
                             required: true, maxlength: 64,
                             disabled: pending() || !ready || !can_use,

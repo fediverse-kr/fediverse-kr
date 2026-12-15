@@ -37,8 +37,8 @@
 
 `backend::flow`의 `begin_challenge` → `get_pending` → ActivityPub 공개 글 검증 → `complete_challenge`가 이어진다. `list_linked_accounts`는 로그인한 회원 자신의 목록만 반환하도록 HTTP에서 회원 UUID를 결정한다.
 
-- 시작 시 확인한 actor와 256비트 난수 코드를 브라우저 nonce/현재 세션에 바인딩한다.
-- 코드 형식은 `fedkr-proof-` 뒤 64자리 hex다. 문구 앞뒤 설명은 가능하나 코드 자체는 바꾸지 않는다.
+- 발급 시 확인한 actor, 요청 ID, 256비트 브라우저 nonce와 현재 세션을 함께 확인한다. 공개 글 표식은 `FED-`와 32자 알파벳에서 뽑은 5자씩 세 묶음(75비트)이다. 10분 내 같은 계정이 올린 공개 글을 검증해야 한다. 표식만으로는 로그인할 수 없다.
+- DM은 별도 경로다. OS 난수로 9자리 숫자를 뽑아 3자리씩 나눠 보낸다. 공백과 하이픈은 무시하며 앞자리 0을 보존한다. 5분, 요청당 5회, 재발급을 합쳐 actor별 15분에 검증 10회·발급 3회까지다. DB에는 원문 대신 요청 ID와 브라우저 비밀값을 포함한 해시만 저장한다. 브라우저 응답에는 코드를 넣지 않는다. 변경 전 진행 중이던 인증은 새로 시작해야 한다.
 - 네트워크 조회 전에 HTTP가 `challenge_begin` 시도를 소비한다. flow가 다시 차감하지 않는다. 확인 단계에서는 `get_pending`이 `challenge_verify`를 소비한다.
 - `VerifiedIdentity`의 actor/handle뿐 아니라 private code hash/발급 시각도 잠근 challenge 행과 정확히 비교한다. 다른 인증 요청의 성공 객체는 재사용할 수 없다.
 - 동일 actor의 동시 최초 가입은 트랜잭션 advisory lock과 UNIQUE 제약으로 직렬화한다. 계정 소유권 충돌 시 자동 병합하지 않는다.

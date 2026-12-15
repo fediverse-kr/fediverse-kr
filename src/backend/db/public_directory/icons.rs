@@ -75,11 +75,12 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::crawler::{self, FetchFuture, Reply, SiteTransport};
+    use crate::backend::crawler::{FetchFuture, Reply, SiteTransport};
     use crate::backend::db::{
         fixtures,
         schema::{directory_icons as icons, directory_jobs as jobs, directory_sites as sites},
     };
+    use crate::backend::runtime::check_site;
     use chrono::{Duration, Utc};
     use std::collections::HashMap;
     use url::Url;
@@ -114,29 +115,45 @@ mod tests {
         let root = Url::parse(&format!("https://{domain}/")).unwrap();
         let icon = Url::parse(&format!("https://{domain}/site.svg")).unwrap();
         let svg = b"<svg><style>rect { fill: red }</style><rect/></svg>".to_vec();
-        let observation = crawler::collect(
-            &Fake(HashMap::from([
-                (
-                    root.to_string(),
-                    Reply {
-                        url: root,
-                        status: 200,
-                        body: Ok(b"<link rel='icon' href='/site.svg'>".to_vec()),
-                    },
-                ),
-                (
-                    icon.to_string(),
-                    Reply {
-                        url: icon,
-                        status: 200,
-                        body: Ok(svg.clone()),
-                    },
-                ),
-            ])),
-            &job,
-        )
-        .await;
-        assert!(db.finish_site(&job, &observation).await.unwrap());
+        let discovery = root.join("/.well-known/nodeinfo").unwrap();
+        let remote = Fake(HashMap::from([
+            (
+                discovery.to_string(),
+                Reply {
+                    url: discovery,
+                    status: 404,
+                    body: Ok(Vec::new()),
+                },
+            ),
+            (
+                root.to_string(),
+                Reply {
+                    url: root,
+                    status: 200,
+                    body: Ok(b"<link rel='icon' href='/site.svg'>".to_vec()),
+                },
+            ),
+            (
+                icon.to_string(),
+                Reply {
+                    url: icon,
+                    status: 200,
+                    body: Ok(svg.clone()),
+                },
+            ),
+        ]));
+        assert!(
+            check_site(&db, &remote, &job, std::time::Duration::from_secs(5))
+                .await
+                .unwrap()
+        );
+        assert!(db
+            .public_site(&domain)
+            .await
+            .unwrap()
+            .unwrap()
+            .alive
+            .is_none());
         let cached = db.public_site_icon(&domain).await.unwrap().unwrap();
         assert_eq!(cached.mime, "image/svg+xml");
         assert_eq!(cached.bytes, svg);

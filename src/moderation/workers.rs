@@ -6,6 +6,34 @@ use serde::{Deserialize, Serialize};
 pub const ISSUE_LIMIT: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClosureReview {
+    pub site_id: String,
+    pub domain: String,
+    pub last_good: String,
+    pub started: String,
+    pub latest: String,
+    pub failures: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeerEvidence {
+    pub domain: String,
+    pub field: String,
+    pub excerpt: String,
+    pub checked_at: String,
+}
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeerReview {
+    pub source_at: Option<String>,
+    pub failed: bool,
+    pub cooling: bool,
+    pub checked: usize,
+    pub unavailable: usize,
+    pub remaining: usize,
+    pub matches: Vec<PeerEvidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerOverview {
     pub captured_at: String,
     pub queue: QueueSummary,

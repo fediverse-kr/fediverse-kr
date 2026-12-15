@@ -5,9 +5,7 @@
 use super::db::{Database, StoreError};
 use super::{
     auth::{self, AuthError, AuthenticatedSession, SessionGrant},
-    federation::{
-        activitypub::MAX_CHALLENGE_AGE_MINUTES, transport::safe_url, webfinger::AccountHandle,
-    },
+    federation::{transport::safe_url, webfinger::AccountHandle},
     identity::{ResolvedActor, VerifiedIdentity},
 };
 use chrono::{DateTime, Duration, Utc};
@@ -16,7 +14,25 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use uuid::Uuid;
 
-const CODE_PREFIX: &str = "fedkr-proof-";
+const CODE_PREFIX: &str = "FED-";
+const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+// A public marker, not a bearer credential. Verification still needs the
+// resolved actor's fresh public Note and the original browser/session.
+fn proof_code() -> Result<String, FlowError> {
+    let mut bytes = [0; 15];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| FlowError::Unavailable)?;
+    let mut code = String::from(CODE_PREFIX);
+    for (i, byte) in bytes.into_iter().enumerate() {
+        if i != 0 && i % 5 == 0 {
+            code.push('-');
+        }
+        code.push(char::from(ALPHABET[usize::from(byte & 31)]));
+    }
+    Ok(code)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlowError {
@@ -136,6 +152,7 @@ impl ProofChallenge {
     }
 }
 
+#[cfg(test)]
 fn hex_secret() -> Result<String, FlowError> {
     let mut bytes = [0u8; 32];
     OsRng
@@ -167,7 +184,17 @@ fn same_hash(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn validate_code(code: &str) -> Result<(), FlowError> {
-    if code.strip_prefix(CODE_PREFIX).is_some_and(is_hex_secret) {
+    if code.len() == 21
+        && code.strip_prefix(CODE_PREFIX).is_some_and(|rest| {
+            rest.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 5 | 11) {
+                    b == b'-'
+                } else {
+                    ALPHABET.contains(&b)
+                }
+            })
+        })
+    {
         Ok(())
     } else {
         Err(FlowError::InvalidChallenge)
@@ -238,7 +265,7 @@ pub(crate) fn validate_binding(
     }
     if row.created_at > now
         || row.expires_at <= now
-        || now - row.created_at >= Duration::minutes(MAX_CHALLENGE_AGE_MINUTES)
+        || now - row.created_at >= Duration::minutes(10)
     {
         return Err(FlowError::Expired);
     }
@@ -284,7 +311,7 @@ pub async fn begin_challenge(
         }
     }
     let id = Uuid::new_v4();
-    let code = format!("{CODE_PREFIX}{}", hex_secret()?);
+    let code = proof_code()?;
     let expires_at = pool
         .create_challenge(id, actor, &digest(browser_nonce), &digest(&code), session)
         .await?;
@@ -438,13 +465,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn challenge_code_is_256_random_bits_and_binding_is_exact() {
+    fn challenge_code_is_short_but_browser_binding_stays_256_bits() {
         let nonce = hex_secret().unwrap();
         let other = hex_secret().unwrap();
         assert_ne!(nonce, other);
         assert!(is_hex_secret(&nonce));
-        assert!(validate_code(&format!("{CODE_PREFIX}{nonce}")).is_ok());
+        assert!(validate_code("FED-AB234-CDE56-FGH78").is_ok());
+        assert!(validate_code(&format!("{CODE_PREFIX}{nonce}")).is_err());
+        assert!(validate_code("001-002-003").is_err());
         assert!(validate_code(&nonce).is_err());
+        assert!(validate_code(&proof_code().unwrap()).is_ok());
         assert!(!same_hash(&digest(&nonce), &digest(&other)));
         assert!(!same_hash(&[], &[]));
         assert!(same_hash(&digest(&nonce), &digest(&nonce)));
@@ -461,7 +491,7 @@ pub(crate) mod tests {
     async fn verified_public_post_is_bound_to_exact_code_actor_and_issue_time() {
         let actor = actor("flow_unit");
         let nonce = hex_secret().unwrap();
-        let code = format!("{CODE_PREFIX}{}", hex_secret().unwrap());
+        let code = proof_code().unwrap();
         let now = Utc::now();
         let issued = now - Duration::seconds(2);
         let mut row = ProofChallenge {
@@ -483,7 +513,7 @@ pub(crate) mod tests {
         let verified = proof(&actor, &code, issued).await;
         assert!(validate_binding(&row, &nonce, &code, None, Utc::now()).is_ok());
         assert!(validate_proof(&row, &verified, Utc::now()).is_ok());
-        row.code_hash = digest(&format!("{CODE_PREFIX}{}", hex_secret().unwrap()));
+        row.code_hash = digest(&proof_code().unwrap());
         assert_eq!(
             validate_proof(&row, &verified, Utc::now()),
             Err(FlowError::InvalidChallenge)
@@ -517,7 +547,7 @@ pub(crate) mod tests {
             get_pending(&pool, issued.id, &other_nonce, &issued.code, None).await,
             Err(FlowError::InvalidChallenge)
         ));
-        let wrong_code = format!("{CODE_PREFIX}{}", hex_secret().unwrap());
+        let wrong_code = proof_code().unwrap();
         assert!(matches!(
             get_pending(&pool, issued.id, &nonce, &wrong_code, None).await,
             Err(FlowError::InvalidChallenge)

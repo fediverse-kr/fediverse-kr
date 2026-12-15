@@ -178,7 +178,7 @@ fn FederatedForm(
                     onmounted: move |event| async move { let _ = event.data().set_focus(true).await; },
                 }
                 p { id: "{prefix}-proof-help", class: "membership-hint",
-                    "공개 범위를 ‘공개’로 선택하고 게시한 뒤, 아래 버튼을 눌러 주세요."
+                    "공개 범위를 ‘공개’로 선택해 게시한 뒤, 10분 안에 이 브라우저에서 아래 버튼을 눌러 주세요."
                 }
                 p { class: "membership-expiry", "유효 기한: " time { datetime: "{issued.expires_at}", "{issued.expires_at}" } }
                 FormMessage { error: true, text: error() }

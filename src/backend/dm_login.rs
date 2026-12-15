@@ -15,9 +15,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use uuid::Uuid;
 
-const CODE_PREFIX: &str = "fedkr-dm-";
-const CODE_BYTES: usize = 16;
-const CODE_LIFETIME: Duration = Duration::minutes(10);
+pub(super) const CODE_LIFETIME: Duration = Duration::minutes(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -80,38 +78,63 @@ impl fmt::Debug for IssuedChallenge {
     }
 }
 
-fn is_hex(value: &str, bytes: usize) -> bool {
-    value.len() == bytes * 2
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn digits(code: &str) -> Option<[u8; 9]> {
+    if code.len() > 64 {
+        return None;
+    }
+    let mut digits = [0; 9];
+    let mut i = 0;
+    for c in code.bytes() {
+        if c.is_ascii_whitespace() || c == b'-' {
+            continue;
+        }
+        if !c.is_ascii_digit() || i == digits.len() {
+            return None;
+        }
+        digits[i] = c;
+        i += 1;
+    }
+    (i == digits.len()).then_some(digits)
 }
 
-pub(crate) fn valid_code(code: &str) -> bool {
-    code.strip_prefix(CODE_PREFIX)
-        .is_some_and(|value| is_hex(value, CODE_BYTES))
-}
-
-pub(crate) fn hash_code(code: &str) -> Vec<u8> {
-    Sha256::digest(code.as_bytes()).to_vec()
+// Only a hash of the random browser secret is persisted. Bind it to this
+// request so a database snapshot alone cannot be used to test short PINs.
+fn hash_code(id: Uuid, nonce: &str, code: &str) -> Result<Vec<u8>, Error> {
+    Ok(Sha256::new()
+        .chain_update(b"fedkr-dm:v2\0")
+        .chain_update(id.as_bytes())
+        .chain_update(nonce.as_bytes())
+        .chain_update(digits(code).ok_or(Error::InvalidChallenge)?)
+        .finalize()
+        .to_vec())
 }
 
 fn new_code() -> Result<String, Error> {
-    let mut bytes = [0u8; CODE_BYTES];
-    OsRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|_| Error::Unavailable)?;
-    let mut code = String::with_capacity(CODE_PREFIX.len() + CODE_BYTES * 2);
-    code.push_str(CODE_PREFIX);
-    for byte in bytes {
-        code.push_str(&format!("{byte:02x}"));
+    let mut code = String::with_capacity(11);
+    let mut count = 0;
+    while count < 9 {
+        let mut bytes = [0; 12];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| Error::Unavailable)?;
+        // Exactly 25 equally likely values per decimal digit.
+        for byte in bytes.into_iter().filter(|b| *b < 250) {
+            if matches!(count, 3 | 6) {
+                code.push('-');
+            }
+            code.push(char::from(b'0' + byte % 10));
+            count += 1;
+            if count == 9 {
+                break;
+            }
+        }
     }
     Ok(code)
 }
 
 fn message(code: &str) -> String {
     format!(
-        "fediverse.kr 로그인 코드입니다.\n코드: {code}\n유효 시간: 10분\n본인이 요청하지 않았다면 이 메시지를 무시해 주세요."
+        "fediverse.kr 로그인 코드입니다.\n코드: {code}\n5분 안에 입력하세요. 다른 사람에게 알려 주지 마세요.\n본인이 요청하지 않았다면 이 메시지를 무시해 주세요."
     )
 }
 
@@ -166,7 +189,7 @@ pub async fn begin(
             id,
             actor,
             &browser_hash,
-            &hash_code(&code),
+            &hash_code(id, nonce, &code)?,
             created_at,
             expires_at,
             session,
@@ -199,12 +222,12 @@ pub async fn finish(
     nonce: &str,
     session: Option<&AuthenticatedSession>,
 ) -> Result<SessionGrant, Error> {
-    if auth::token_hash(nonce).is_none() || !valid_code(code) {
+    if auth::token_hash(nonce).is_none() {
         return Err(Error::InvalidChallenge);
     }
     let claimed = state
         .db
-        .claim_dm_login(id, nonce, &hash_code(code), session)
+        .claim_dm_login(id, nonce, &hash_code(id, nonce, code)?, session)
         .await
         .map_err(Error::from)?;
     let grant = api_login::complete_dm(state, claimed.pending, claimed.actor, nonce, session)
@@ -231,7 +254,7 @@ mod tests {
         let marker = Uuid::new_v4().simple().to_string();
         a.id = format!("https://social.example.org/users/{marker}");
         a.handle = format!("@{marker}@social.example.org");
-        let code = new_code().unwrap();
+        let code = "001-002-003".to_string();
         for destroy in [true, false] {
             let id = Uuid::new_v4();
             let now = Utc::now();
@@ -239,7 +262,7 @@ mod tests {
                 id,
                 &a,
                 &api_login::hash(&nonce),
-                &hash_code(&code),
+                &hash_code(id, &nonce, &code).unwrap(),
                 now,
                 now + CODE_LIFETIME,
                 None,
@@ -252,10 +275,8 @@ mod tests {
                     .is_err()
             );
             assert_eq!(db.dm_login_attempts(id).await.unwrap(), Some(0));
-            for n in 1..=if destroy { 8 } else { 1 } {
-                assert!(finish(&state, id, &new_code().unwrap(), &nonce, None)
-                    .await
-                    .is_err());
+            for n in 1..=if destroy { 5 } else { 1 } {
+                assert!(finish(&state, id, "001002004", &nonce, None).await.is_err());
                 assert_eq!(db.dm_login_attempts(id).await.unwrap(), Some(n));
             }
             if destroy {
@@ -265,7 +286,7 @@ mod tests {
                 ));
             } else {
                 let (one, two) = tokio::join!(
-                    finish(&state, id, &code, &nonce, None),
+                    finish(&state, id, "001002003", &nonce, None),
                     finish(&state, id, &code, &nonce, None)
                 );
                 assert_ne!(one.is_ok(), two.is_ok());
@@ -279,6 +300,47 @@ mod tests {
                 fixtures::delete_members(db, &[grant.member.id]).await;
             }
             db.cancel_dm_login(id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+    async fn dm_code_reissue_does_not_reset_actor_budget_or_expiry() {
+        let state = api_login::integration_tests::state().await;
+        let mut a = actor();
+        a.id = format!("https://social.example.org/users/{}", Uuid::new_v4());
+        for attempt in 0..=11 {
+            let nonce = api_login::secret().unwrap();
+            let id = Uuid::new_v4();
+            let now = Utc::now() - Duration::minutes(if attempt == 0 { 6 } else { 0 });
+            state
+                .db
+                .create_dm_login(
+                    id,
+                    &a,
+                    &api_login::hash(&nonce),
+                    &hash_code(id, &nonce, "001-002-003").unwrap(),
+                    now,
+                    now + CODE_LIFETIME,
+                    None,
+                )
+                .await
+                .unwrap();
+            let input = if attempt == 0 || attempt == 11 {
+                "001002003"
+            } else {
+                "001002004"
+            };
+            let result = finish(&state, id, input, &nonce, None).await.err();
+            assert_eq!(
+                result,
+                Some(match attempt {
+                    0 => Error::Expired,
+                    11 => Error::RateLimited,
+                    _ => Error::InvalidChallenge,
+                })
+            );
+            state.db.cancel_dm_login(id).await.unwrap();
         }
     }
 
@@ -298,29 +360,44 @@ mod tests {
     fn dm_codes_are_random_opaque_and_strictly_formatted() {
         let first = new_code().unwrap();
         let second = new_code().unwrap();
-        assert_ne!(first, second);
-        assert!(valid_code(&first));
-        assert_eq!(hash_code(&first).len(), 32);
-        assert!(!hash_code(&first)
-            .windows(first.len())
-            .any(|window| window == first.as_bytes()));
+        assert!(digits(&first).is_some() && digits(&second).is_some());
+        assert_eq!(
+            first.split('-').map(str::len).collect::<Vec<_>>(),
+            vec![3, 3, 3]
+        );
+        let id = Uuid::new_v4();
+        let nonce = api_login::secret().unwrap();
+        let digest = hash_code(id, &nonce, "001002003").unwrap();
+        assert_eq!(digest.len(), 32);
+        assert_eq!(hash_code(id, &nonce, " 001-002 003\n").unwrap(), digest);
+        assert_ne!(
+            hash_code(Uuid::new_v4(), &nonce, "001002003").unwrap(),
+            digest
+        );
+        assert_ne!(
+            hash_code(id, &api_login::secret().unwrap(), "001002003").unwrap(),
+            digest
+        );
+        for bad in ["00100200", "0010020034", "00l002003", "００１００２００３"] {
+            assert!(digits(bad).is_none());
+        }
         for invalid in [
             "fedkr-dm-",
             "fedkr-dm-0123456789abcdef",
             "fedkr-dm-0123456789abcdef0123456789ABCDEf",
             "fedkr-proof-0123456789abcdef0123456789abcdef",
         ] {
-            assert!(!valid_code(invalid), "accepted {invalid}");
+            assert!(digits(invalid).is_none(), "accepted {invalid}");
         }
     }
 
     #[test]
     fn dm_message_has_no_recipient_mention_and_delivery_key_is_stable_ascii() {
         let id = Uuid::nil();
-        let code = "fedkr-dm-0123456789abcdef0123456789abcdef";
+        let code = "001-002-003";
         let text = message(code);
         assert!(!text.contains('@'));
-        assert!(text.contains(code));
+        assert!(text.contains(code) && text.contains("5분"));
         assert_eq!(
             delivery_key(id),
             "fedkr-dm-login-00000000-0000-0000-0000-000000000000"

@@ -8,7 +8,9 @@ const FILTERS:&str=" AND ($1='' OR strpos(lower(concat_ws(' ',s.domain,s.name,o.
     AND ($4='' OR EXISTS (SELECT 1 FROM catalog_software c WHERE lower(c.name)=lower(o.software) AND coalesce(nullif(c.family,''),c.name)=$4)
          OR ($4=o.software AND NOT EXISTS (SELECT 1 FROM catalog_software c WHERE lower(c.name)=lower(o.software))))
     AND ($5='' OR $5=ANY(d.tags))
-    AND ($6='all' OR ($6='yes' AND NOT s.is_closed AND o.is_alive IS TRUE) OR ($6='no' AND NOT s.is_closed AND o.is_alive IS FALSE) OR ($6='unknown' AND NOT s.is_closed AND o.is_alive IS NULL) OR ($6='closed' AND s.is_closed))";
+    AND ($6='all' OR ($6='closed' AND s.is_closed) OR (NOT s.is_closed AND $6=CASE
+        WHEN o.is_alive IS NULL OR s.health_gap_at IS NOT NULL OR o.nodeinfo_error='nodeinfo_unavailable' OR (NOT o.is_alive AND o.status_code IN (401,403,407,429,451)) THEN 'unknown'
+        WHEN o.is_alive THEN 'yes' ELSE 'no' END))";
 const REGISTRATION:&str="($7='all' OR (NOT s.is_closed AND (
     ($7='open' AND o.registration_open IS TRUE AND d.invite_only IS NOT TRUE)
     OR ($7='approval' AND o.registration_open IS TRUE AND d.approval_required IS TRUE AND d.invite_only IS NOT TRUE)

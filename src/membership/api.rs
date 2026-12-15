@@ -113,6 +113,14 @@ pub async fn begin_federated(handle: String) -> Result<Challenge, ServerFnError>
         .resolve_account(&handle)
         .await
         .map_err(federation_error)?;
+    crate::backend::auth::consume_attempt(
+        &state.db,
+        "challenge_begin",
+        format!("proof:actor:{}", actor.id).as_bytes(),
+        3,
+    )
+    .await
+    .map_err(auth_error)?;
     let issued = crate::backend::flow::begin_challenge(&state.db, &actor, &nonce, session.as_ref())
         .await
         .map_err(flow_error)?;
@@ -139,6 +147,14 @@ pub async fn finish_federated(challenge_id: String, code: String) -> Result<Memb
     crate::backend::auth::consume_attempt(&state.db, "challenge_verify", b"network:global", 180)
         .await
         .map_err(auth_error)?;
+    crate::backend::auth::consume_attempt(
+        &state.db,
+        "challenge_verify",
+        format!("proof:actor:{}", pending.actor.id).as_bytes(),
+        10,
+    )
+    .await
+    .map_err(auth_error)?;
     let proof = crate::backend::identity::client_with_signer(state.signer.clone())
         .verify_public_post(&pending.actor, &code, pending.created_at)
         .await
@@ -386,11 +402,11 @@ pub(crate) mod server {
         error(code, &e.to_string())
     }
     pub fn federation_error(e: FederationError) -> ServerFnError {
-        if matches!(e,FederationError::HttpStatus(401|403)) {
+        if matches!(e, FederationError::HttpStatus(401 | 403)) {
             return ServerFnError::ServerError {
-                code:400,
-                message:"이 서버에서 계정 조회를 허용하지 않았어요. API로 로그인해 보세요.".into(),
-                details:Some(serde_json::json!({"kind":"remote_fetch_denied"})),
+                code: 400,
+                message: "이 서버에서 계정 조회를 허용하지 않았어요. API로 로그인해 보세요.".into(),
+                details: Some(serde_json::json!({"kind":"remote_fetch_denied"})),
             };
         }
         error(400, &e.to_string())

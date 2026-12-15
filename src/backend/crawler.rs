@@ -1,6 +1,6 @@
 //! Bounded unsigned public-site reads. Authentication remains AP-only and signed.
 use super::{
-    directory::{canonical_domain, CrawlJob, Icon, NodeInfo, Observation},
+    directory::{canonical_domain, CrawlJob, Icon, NodeInfo, Observation, SiteImages},
     federation::{
         transport::{pinned_request, safe_url},
         FederationError,
@@ -17,6 +17,7 @@ use std::{
 };
 use url::Url;
 
+pub mod peers;
 pub const PAGE_LIMIT: usize = 256 * 1024;
 pub const ICON_LIMIT: usize = 512 * 1024;
 pub type FetchFuture<'a, T = Reply> =
@@ -30,7 +31,7 @@ pub struct Reply {
 pub trait SiteTransport: Send + Sync {
     fn get<'a>(&'a self, url: &'a Url, max_bytes: usize) -> FetchFuture<'a>;
 
-    fn root<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+    fn probe<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
         Box::pin(async move {
             self.get(url, PAGE_LIMIT)
                 .await
@@ -44,7 +45,7 @@ impl SiteTransport for PublicHttp {
         Box::pin(async move { fetch(input, cap, false).await.map(|(reply, _)| reply) })
     }
 
-    fn root<'a>(&'a self, input: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
+    fn probe<'a>(&'a self, input: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
         Box::pin(fetch(input, PAGE_LIMIT, true))
     }
 }
@@ -52,12 +53,24 @@ impl SiteTransport for PublicHttp {
 async fn fetch(
     input: &Url,
     cap: usize,
-    root: bool,
+    nodeinfo: bool,
+) -> Result<(Reply, DateTime<Utc>), &'static str> {
+    fetch_limited(input, cap, nodeinfo, 3).await
+}
+
+async fn fetch_limited(
+    input: &Url,
+    cap: usize,
+    nodeinfo: bool,
+    max_redirects: usize,
 ) -> Result<(Reply, DateTime<Utc>), &'static str> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     tokio::time::timeout_at(deadline, async {
         let mut url = safe_url(input.as_str()).map_err(|_| "unsafe_url")?;
-        for redirect in 0..=3 {
+        for redirect in 0..=max_redirects {
+            if nodeinfo && url.path() == "/" {
+                return Err("invalid_nodeinfo_link");
+            }
             let request =
                 pinned_request(reqwest::Method::GET, &url)
                     .await
@@ -69,13 +82,20 @@ async fn fetch(
                     })?;
             let mut response = request
                 .header("user-agent", "fediverse.kr/2 site-directory")
-                .header("accept", "application/json, text/html, image/*;q=0.8")
+                .header(
+                    "accept",
+                    if nodeinfo {
+                        "application/json, application/jrd+json, */*;q=0.1"
+                    } else {
+                        "application/json, text/html, image/*;q=0.8"
+                    },
+                )
                 .send()
                 .await
                 .map_err(|_| "network_error")?;
             let status = response.status().as_u16();
             if [301, 302, 303, 307, 308].contains(&status) {
-                if redirect == 3 {
+                if redirect == max_redirects {
                     return Err("redirect_limit");
                 }
                 let location = response
@@ -88,21 +108,15 @@ async fn fetch(
                 continue;
             }
             let checked_at = Utc::now();
-            if root
-                && (status == 429
-                    || (status == 503 && response.headers().contains_key("retry-after")))
-            {
+            if status == 429 || (status == 503 && response.headers().contains_key("retry-after")) {
                 return Err("upstream_backoff");
             }
-            // Health is established by headers, not by optional HTML.
-            let body = if root && !(200..400).contains(&status) {
+            let body = if status != 200 {
                 Ok(Vec::new())
-            } else if root {
+            } else {
                 tokio::time::timeout_at(deadline, read_body(&mut response, cap))
                     .await
                     .unwrap_or(Err("body_read_timeout"))
-            } else {
-                read_body(&mut response, cap).await
             };
             return Ok((Reply { url, status, body }, checked_at));
         }
@@ -124,12 +138,6 @@ async fn read_body(response: &mut reqwest::Response, cap: usize) -> Result<Vec<u
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-fn json(reply: Reply) -> Result<Value, &'static str> {
-    if reply.status != 200 {
-        return Err("nodeinfo_http_status");
-    }
-    serde_json::from_slice(&reply.body?).map_err(|_| "invalid_json")
 }
 fn text(value: &Value, max: usize) -> Option<String> {
     let value = value.as_str()?.trim();
@@ -161,24 +169,16 @@ pub(crate) fn parse_nodeinfo(v: &Value) -> Result<NodeInfo, &'static str> {
         posts: count("/usage/localPosts"),
     })
 }
-async fn nodeinfo<T: SiteTransport>(transport: &T, base: &Url) -> Result<NodeInfo, &'static str> {
-    let discovery = json(
-        transport
-            .get(
-                &base
-                    .join("/.well-known/nodeinfo")
-                    .map_err(|_| "invalid_discovery")?,
-                PAGE_LIMIT,
-            )
-            .await?,
-    )?;
+fn nodeinfo_link(discovery: &Value) -> Result<Url, &'static str> {
     let links = discovery["links"].as_array().ok_or("no_nodeinfo_link")?;
     for version in ["2.1", "2.0"] {
         let rel = format!("http://nodeinfo.diaspora.software/ns/schema/{version}");
         if let Some(link) = links.iter().find(|l| l["rel"].as_str() == Some(&rel)) {
             let url = safe_url(link["href"].as_str().ok_or("invalid_nodeinfo_link")?)
                 .map_err(|_| "unsafe_nodeinfo_link")?;
-            return parse_nodeinfo(&json(transport.get(&url, PAGE_LIMIT).await?)?);
+            if url.path() != "/" {
+                return Ok(url);
+            }
         }
     }
     Err("no_nodeinfo_link")
@@ -212,6 +212,7 @@ struct IconLinks {
 fn safe_link(base: &Url, href: &str) -> Option<Url> {
     base.join(href)
         .ok()
+        .filter(|url| url.path() != "/" || url.origin() != base.origin())
         .and_then(|url| safe_url(url.as_str()).ok())
 }
 
@@ -533,77 +534,53 @@ pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 const RECHECKS: usize = 2;
 const RECHECK_DELAY: Duration = Duration::from_secs(2);
 
-fn observation_gap(result: &Observation) -> Option<&'static str> {
-    match (result.status, result.health_error.as_deref()) {
-        (Some(429), _) | (_, Some("upstream_backoff")) => Some("upstream_backoff"),
-        (
-            _,
-            Some(
-                "invalid_domain" | "unsafe_url" | "unsafe_host" | "unsafe_redirect"
-                | "invalid_redirect" | "redirect_limit",
-            ),
-        ) => Some("probe_policy"),
-        _ => None,
-    }
-}
-
-async fn probe<T: SiteTransport>(
-    transport: &T,
-    job: &CrawlJob,
-) -> (Observation, Option<(Url, Reply)>) {
-    let Ok(domain) = canonical_domain(&job.domain) else {
-        return (Observation::failed("invalid_domain"), None);
-    };
-    let base = Url::parse(&format!("https://{domain}/")).expect("validated domain");
-    let (mut result, mut root) = root_observation(transport, &base).await;
-    if job.was_alive && !result.alive && observation_gap(&result).is_none() {
-        let first_failed_at = result.checked_at;
-        for _ in 0..RECHECKS {
-            tokio::time::sleep(RECHECK_DELAY).await;
-            (result, root) = root_observation(transport, &base).await;
-            if result.alive || observation_gap(&result).is_some() {
-                break;
-            }
-        }
-        if !result.alive && observation_gap(&result).is_none() {
-            result.first_failed_at = Some(first_failed_at);
-        }
-    }
-    (result, root.map(|root| (base, root)))
-}
-
-async fn root_observation<T: SiteTransport>(
+// A missing, blocked or malformed NodeInfo document is not an outage. Only
+// network failures and server errors participate in outage confirmation.
+async fn nodeinfo_probe<T: SiteTransport>(
     transport: &T,
     base: &Url,
-) -> (Observation, Option<Reply>) {
+) -> Result<Observation, &'static str> {
     let start = Instant::now();
-    let (root, checked_at) = match transport.root(base).await {
-        Ok(r) => r,
-        Err(e) => return (Observation::failed(e), None),
-    };
-    let result = Observation {
-        alive: (200..400).contains(&root.status),
-        response_ms: Some(start.elapsed().as_millis().min(i32::MAX as u128) as i32),
-        status: Some(i32::from(root.status)),
-        health_error: None,
-        checked_at,
-        first_failed_at: None,
-        nodeinfo: None,
-        nodeinfo_error: None,
-        icon: None,
-        header: None,
-        icon_collection_complete: false,
-    };
-    let alive = result.alive;
-    (result, alive.then_some(root))
-}
-
-pub async fn collect<T: SiteTransport>(transport: &T, job: &CrawlJob) -> Observation {
-    let (mut result, root) = probe(transport, job).await;
-    if let Some((base, root)) = root {
-        enrich(transport, job, base, root, &mut result).await;
+    let mut url = base.join("/.well-known/nodeinfo").expect("static path");
+    for discovery in [true, false] {
+        let (reply, checked_at) = match transport.probe(&url).await {
+            Ok(answer) => answer,
+            Err(e @ ("network_error" | "unreachable_host" | "request_timeout")) => {
+                return Ok(Observation::failed(&format!("nodeinfo_{e}")))
+            }
+            Err("upstream_backoff") => return Err("upstream_backoff"),
+            Err("unsafe_url" | "unsafe_host" | "unsafe_redirect") => return Err("probe_policy"),
+            Err(_) => return Err("nodeinfo_unavailable"),
+        };
+        let status = reply.status;
+        let info = match status {
+            429 => return Err("upstream_backoff"),
+            501 => return Err("nodeinfo_unavailable"),
+            500..=599 => None,
+            200 => {
+                let bytes = reply.body.map_err(|_| "nodeinfo_unavailable")?;
+                let data: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| "nodeinfo_unavailable")?;
+                if discovery {
+                    url = nodeinfo_link(&data).map_err(|_| "nodeinfo_unavailable")?;
+                    continue;
+                }
+                Some(parse_nodeinfo(&data).map_err(|_| "nodeinfo_unavailable")?)
+            }
+            _ => return Err("nodeinfo_unavailable"),
+        };
+        return Ok(Observation {
+            alive: info.is_some(),
+            response_ms: Some(start.elapsed().as_millis().min(i32::MAX as u128) as i32),
+            status: Some(i32::from(status)),
+            health_error: info.is_none().then(|| "nodeinfo_http_status".into()),
+            checked_at,
+            first_failed_at: None,
+            nodeinfo: info,
+            nodeinfo_error: None,
+        });
     }
-    result
+    Err("nodeinfo_unavailable")
 }
 
 pub(crate) async fn collect_scheduled<T: SiteTransport>(
@@ -611,67 +588,58 @@ pub(crate) async fn collect_scheduled<T: SiteTransport>(
     job: &CrawlJob,
     budget: Duration,
 ) -> Result<Observation, &'static str> {
-    let deadline = tokio::time::Instant::now() + budget;
-    let (mut result, root) = tokio::time::timeout_at(deadline, probe(transport, job))
-        .await
-        .map_err(|_| "collection_timeout")?;
-    if let Some(error) = observation_gap(&result) {
-        return Err(error);
-    }
-    if let Some((base, root)) = root {
-        if tokio::time::timeout_at(deadline, enrich(transport, job, base, root, &mut result))
-            .await
-            .is_err()
-        {
-            // A confirmed HTTP response must survive a metadata/icon collection timeout.
-            result
-                .nodeinfo_error
-                .get_or_insert_with(|| "collection_timeout".to_owned());
-        }
-    }
-    Ok(result)
-}
-
-async fn enrich<T: SiteTransport>(
-    transport: &T,
-    job: &CrawlJob,
-    base: Url,
-    root: Reply,
-    result: &mut Observation,
-) {
-    match nodeinfo(transport, &base).await {
-        Ok(info) => result.nodeinfo = Some(info),
-        Err(e) => result.nodeinfo_error = Some(e.to_owned()),
-    }
-    if job.needs_icon {
-        let fallback = base.join("/favicon.ico").expect("static path");
-        let mut links = root
-            .body
-            .as_ref()
-            .ok()
-            .map(|html| icon_links(html, &root.url))
-            .unwrap_or_default();
-        for manifest in std::mem::take(&mut links.manifests).into_iter().take(2) {
-            if let Some(Reply {
-                url,
-                status: 200,
-                body: Ok(bytes),
-            }) = icon_reply(transport, &manifest, MANIFEST_LIMIT).await
-            {
-                for candidate in manifest_icon_candidates(&bytes, &url) {
-                    push_icon_candidate(
-                        &mut links,
-                        candidate.url,
-                        candidate.declared_area,
-                        candidate.source_priority,
-                    );
+    tokio::time::timeout(budget, async {
+        let domain = canonical_domain(&job.domain).map_err(|_| "probe_policy")?;
+        let base = Url::parse(&format!("https://{domain}/")).expect("validated domain");
+        let mut result = nodeinfo_probe(transport, &base).await?;
+        if job.was_alive && !result.alive {
+            let first_failed_at = result.checked_at;
+            for _ in 0..RECHECKS {
+                tokio::time::sleep(RECHECK_DELAY).await;
+                result = nodeinfo_probe(transport, &base).await?;
+                if result.alive {
+                    return Ok(result);
                 }
             }
+            result.first_failed_at = Some(first_failed_at);
         }
-        (result.icon, result.header) =
-            best_icon(transport, links.icons, links.site_images, fallback).await;
-        result.icon_collection_complete = true;
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "collection_timeout")?
+}
+
+pub(crate) async fn collect_images<T: SiteTransport>(
+    transport: &T,
+    domain: &str,
+) -> Result<SiteImages, &'static str> {
+    let domain = canonical_domain(domain).map_err(|_| "invalid_domain")?;
+    let base = Url::parse(&format!("https://{domain}/")).expect("validated domain");
+    let root = transport.get(&base, PAGE_LIMIT).await?;
+    if root.status != 200 {
+        return Err("homepage_http_status");
     }
+    let fallback = base.join("/favicon.ico").expect("static path");
+    let mut links = icon_links(&root.body?, &root.url);
+    for manifest in std::mem::take(&mut links.manifests).into_iter().take(2) {
+        if let Some(Reply {
+            url,
+            status: 200,
+            body: Ok(bytes),
+        }) = icon_reply(transport, &manifest, MANIFEST_LIMIT).await
+        {
+            for candidate in manifest_icon_candidates(&bytes, &url) {
+                push_icon_candidate(
+                    &mut links,
+                    candidate.url,
+                    candidate.declared_area,
+                    candidate.source_priority,
+                );
+            }
+        }
+    }
+    let (icon, header) = best_icon(transport, links.icons, links.site_images, fallback).await;
+    Ok(SiteImages { icon, header })
 }
 
 #[cfg(test)]
@@ -705,68 +673,40 @@ mod tests {
             .unwrap();
         bytes
     }
-    struct RootSequence(
-        pub std::sync::Mutex<std::collections::VecDeque<Result<u16, &'static str>>>,
-    );
-    impl SiteTransport for RootSequence {
-        fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
-            Box::pin(async move {
-                if url.path() != "/" {
-                    return Err("no_nodeinfo_link");
-                }
-                let status = self
-                    .0
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("unexpected root probe")?;
-                Ok(Reply {
-                    url: url.clone(),
-                    status,
-                    body: Ok(vec![]),
-                })
-            })
-        }
-    }
     #[tokio::test]
-    async fn transient_root_failure_does_not_become_an_outage() {
-        let transport = RootSequence(std::sync::Mutex::new(
-            [Err("network_error"), Ok(200)].into(),
-        ));
-        let mut job = job();
-        job.was_alive = true;
-        assert!(
-            collect_scheduled(&transport, &job, Duration::from_secs(60))
-                .await
-                .unwrap()
-                .alive
-        );
-        assert!(transport.0.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn metadata_deadline_does_not_discard_a_confirmed_response() {
-        struct SlowMetadata;
-        impl SiteTransport for SlowMetadata {
+    async fn transient_nodeinfo_failure_does_not_become_an_outage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Sequence(AtomicUsize);
+        impl SiteTransport for Sequence {
             fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
                 Box::pin(async move {
-                    if url.path() != "/" {
-                        return std::future::pending().await;
-                    }
+                    let body = match (self.0.fetch_add(1, Ordering::Relaxed), url.path()) {
+                        (0, "/.well-known/nodeinfo") => return Err("network_error"),
+                        (1, "/.well-known/nodeinfo") => br#"{"links":[{"rel":"http://nodeinfo.diaspora.software/ns/schema/2.0","href":"https://social.example.com/nodeinfo/2.0"}]}"#.to_vec(),
+                        (2, "/nodeinfo/2.0") => br#"{"version":"2.0"}"#.to_vec(),
+                        other => panic!("unexpected request: {other:?}"),
+                    };
                     Ok(Reply {
                         url: url.clone(),
                         status: 200,
-                        body: Ok(vec![]),
+                        body: Ok(body),
                     })
                 })
             }
         }
-        let result = collect_scheduled(&SlowMetadata, &job(), Duration::from_millis(30))
-            .await
-            .unwrap();
+        let mut job = job();
+        job.was_alive = true;
+        let result = collect_scheduled(
+            &Sequence(AtomicUsize::new(0)),
+            &job,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
         assert!(result.alive);
-        assert_eq!(result.nodeinfo_error.as_deref(), Some("collection_timeout"));
+        assert!(result.first_failed_at.is_none());
     }
+
     #[test]
     fn missing_or_malformed_values_are_unknown_not_zero_or_false() {
         let n=parse_nodeinfo(&json!({"version":"2.0","usage":{"users":{"total":-1,"activeMonth":"12"}},"openRegistrations":"true"})).unwrap();
@@ -782,34 +722,81 @@ mod tests {
         assert_eq!(n.registration_open, Some(false));
     }
     #[tokio::test]
-    async fn nodeinfo_failure_does_not_turn_a_healthy_site_offline() {
-        let url = Url::parse("https://social.example.com/").unwrap();
-        let t = Fake(HashMap::from([(
-            url.to_string(),
-            Reply {
-                url,
-                status: 200,
-                body: Err("body_too_large"),
-            },
-        )]));
-        let r = collect(&t, &job()).await;
-        assert!(r.alive);
-        assert_eq!(r.status, Some(200));
-        assert!(r.nodeinfo.is_none());
-        assert!(r.nodeinfo_error.is_some());
-        let r = collect(&Fake(HashMap::new()), &job()).await;
-        assert!(!r.alive);
-        assert_eq!(r.response_ms, None);
+    async fn periodic_probe_uses_only_nodeinfo_and_treats_blocking_as_a_gap() {
+        struct Check(u16);
+        impl SiteTransport for Check {
+            fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
+                Box::pin(async move {
+                    let (status, body) = match url.path() {
+                        "/.well-known/nodeinfo" => (200, br#"{"links":[{"rel":"http://nodeinfo.diaspora.software/ns/schema/2.0","href":"https://social.example.com/nodeinfo/2.0"}]}"#.to_vec()),
+                        "/nodeinfo/2.0" => (self.0, br#"{"version":"2.0","usage":{"users":{"total":17}}}"#.to_vec()),
+                        path => panic!("unexpected request: {path}"),
+                    };
+                    Ok(Reply {
+                        url: url.clone(),
+                        status,
+                        body: Ok(body),
+                    })
+                })
+            }
+        }
+        let mut site = job();
+        site.was_alive = true;
+        let budget = Duration::from_millis(250);
+        let ok = collect_scheduled(&Check(200), &site, budget).await.unwrap();
+        assert!(ok.alive);
+        assert_eq!(ok.nodeinfo.unwrap().users, Some(17));
+        for status in [403, 404, 501] {
+            assert_eq!(
+                collect_scheduled(&Check(status), &site, budget)
+                    .await
+                    .unwrap_err(),
+                "nodeinfo_unavailable"
+            );
+        }
     }
+    #[tokio::test]
+    async fn unsupported_nodeinfo_never_falls_back_to_the_homepage() {
+        struct Discovery(Result<Vec<u8>, &'static str>);
+        impl SiteTransport for Discovery {
+            fn get<'a>(&'a self, url: &'a Url, _: usize) -> FetchFuture<'a> {
+                Box::pin(async move {
+                    assert_eq!(url.path(), "/.well-known/nodeinfo");
+                    Ok(Reply {
+                        url: url.clone(),
+                        status: 200,
+                        body: self.0.clone(),
+                    })
+                })
+            }
+        }
+        let root_link = json!({"links": [{
+            "rel": "http://nodeinfo.diaspora.software/ns/schema/2.0",
+            "href": "https://social.example.com/"
+        }]});
+        for body in [
+            Err("body_too_large"),
+            Ok(b"<html>challenge</html>".to_vec()),
+            Ok(br#"{"links":[]}"#.to_vec()),
+            Ok(root_link.to_string().into_bytes()),
+        ] {
+            assert_eq!(
+                collect_scheduled(&Discovery(body), &job(), Duration::from_secs(1))
+                    .await
+                    .unwrap_err(),
+                "nodeinfo_unavailable"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn favicon_collection_accepts_safe_svg_and_falls_back_after_bad_svg() {
         let root = Url::parse("https://social.example.com/").unwrap();
         let primary = Url::parse("https://social.example.com/site.svg").unwrap();
         let fallback = Url::parse("https://social.example.com/favicon.ico").unwrap();
-        let mut svg_job = job();
-        svg_job.needs_icon = true;
+        let domain = "social.example.com";
         let svg = b"<svg><style>rect { fill: red }</style><rect/></svg>".to_vec();
-        let collected = collect(
+        let collected = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -828,16 +815,17 @@ mod tests {
                     },
                 ),
             ])),
-            &svg_job,
+            domain,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             collected.icon.as_ref().map(|icon| icon.mime),
             Some("image/svg+xml")
         );
         assert_eq!(collected.icon.unwrap().bytes, svg);
 
-        let collected = collect(
+        let collected = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -864,9 +852,10 @@ mod tests {
                     },
                 ),
             ])),
-            &svg_job,
+            domain,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             collected.icon.as_ref().map(|icon| icon.mime),
             Some("image/png")
@@ -888,10 +877,9 @@ mod tests {
         let touch = Url::parse("https://social.example.com/touch-512.png").unwrap();
         let manifest = Url::parse("https://social.example.com/manifest.webmanifest").unwrap();
         let app = Url::parse("https://social.example.com/app-1024.png").unwrap();
-        let mut icon_job = job();
-        icon_job.needs_icon = true;
+        let domain = "social.example.com";
         let selected = png(1024, 1024);
-        let collected = collect(
+        let collected = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -922,9 +910,9 @@ mod tests {
                     Reply { url: app, status: 200, body: Ok(selected.clone()) },
                 ),
             ])),
-            &icon_job,
+            domain,
         )
-        .await;
+        .await.unwrap();
         assert_eq!(collected.icon.unwrap().bytes, selected);
     }
 
@@ -943,10 +931,8 @@ mod tests {
         let claimed = root.join("/claimed-large.png").unwrap();
         let actual_large = root.join("/actual-large.png").unwrap();
         let large = png(512, 512);
-        let mut icon_job = job();
-        icon_job.domain = "area.example.com".to_owned();
-        icon_job.needs_icon = true;
-        let collected = collect(
+        let domain = "area.example.com";
+        let collected = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -965,9 +951,9 @@ mod tests {
                     Reply { url: actual_large, status: 200, body: Ok(large.clone()) },
                 ),
             ])),
-            &icon_job,
+            domain,
         )
-        .await;
+        .await.unwrap();
         assert_eq!(collected.icon.unwrap().bytes, large);
     }
 
@@ -986,10 +972,8 @@ mod tests {
         let oversized = root.join("/too-wide.png").unwrap();
         let fallback = root.join("/favicon.ico").unwrap();
         let fallback_bytes = png(32, 32);
-        let mut icon_job = job();
-        icon_job.domain = "limits.example.com".to_owned();
-        icon_job.needs_icon = true;
-        let collected = collect(
+        let domain = "limits.example.com";
+        let collected = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -1016,9 +1000,10 @@ mod tests {
                     },
                 ),
             ])),
-            &icon_job,
+            domain,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(collected.icon.unwrap().bytes, fallback_bytes);
     }
 
@@ -1039,12 +1024,10 @@ mod tests {
         let root = Url::parse("https://timeout.example.com/").unwrap();
         let fallback = root.join("/favicon.ico").unwrap();
         let fallback_bytes = valid_png();
-        let mut icon_job = job();
-        icon_job.domain = "timeout.example.com".to_owned();
-        icon_job.needs_icon = true;
+        let domain = "timeout.example.com";
         let collected = tokio::time::timeout(
             Duration::from_millis(2_500),
-            collect(
+            collect_images(
                 &Slow(HashMap::from([
                     (
                         root.to_string(),
@@ -1063,11 +1046,12 @@ mod tests {
                         },
                     ),
                 ])),
-                &icon_job,
+                domain,
             ),
         )
         .await
-        .expect("bounded candidate fetch must leave time for fallback");
+        .expect("bounded candidate fetch must leave time for fallback")
+        .unwrap();
         assert_eq!(collected.icon.map(|icon| icon.bytes), Some(fallback_bytes));
     }
 
@@ -1107,16 +1091,15 @@ mod tests {
                 body: Ok(fallback_bytes.clone()),
             },
         );
-        let mut icon_job = job();
-        icon_job.domain = "fallback.example.com".to_owned();
-        icon_job.needs_icon = true;
-        let collected = collect(&Fake(responses), &icon_job).await;
+        let domain = "fallback.example.com";
+        let collected = collect_images(&Fake(responses), domain).await.unwrap();
         assert_eq!(collected.icon.map(|icon| icon.bytes), Some(fallback_bytes));
     }
 
     #[test]
     fn icons_use_html_tokens_and_safe_urls_not_remote_content_types() {
         let base = Url::parse("https://social.example.com/sub/").unwrap();
+        assert!(safe_link(&base, "/#logo").is_none());
         let links = icon_links(br#"<LINK href='../logo.png' REL='SHORTCUT ICON'>"#, &base);
         assert_eq!(
             links.icons[0].url.as_str(),
@@ -1194,10 +1177,8 @@ mod tests {
             Some((1200, 630))
         );
         assert!(site_image_dimensions_suitable(1200, 630));
-        let mut icon_job = job();
-        icon_job.domain = "site-image.example.com".into();
-        icon_job.needs_icon = true;
-        let result = collect(
+        let domain = "site-image.example.com";
+        let result = collect_images(
             &Fake(HashMap::from([
                 (
                     root.to_string(),
@@ -1224,9 +1205,9 @@ mod tests {
                     },
                 ),
             ])),
-            &icon_job,
+            domain,
         )
-        .await;
+        .await.unwrap();
 
         assert_eq!(
             result
@@ -1313,11 +1294,11 @@ mod tests {
                 body: Ok(Vec::new()),
             },
         ));
-        let mut icon_job = job();
-        icon_job.domain = "fallback-shapes.example.com".into();
-        icon_job.needs_icon = true;
+        let domain = "fallback-shapes.example.com";
 
-        let result = collect(&Fake(HashMap::from_iter(entries)), &icon_job).await;
+        let result = collect_images(&Fake(HashMap::from_iter(entries)), domain)
+            .await
+            .unwrap();
         assert_eq!(
             result.icon.as_ref().map(|icon| icon.bytes.as_slice()),
             Some(icon.as_slice())
@@ -1370,11 +1351,11 @@ mod tests {
                 body: Ok(fallback_bytes.clone()),
             },
         ));
-        let mut icon_job = job();
-        icon_job.domain = "meta-budget.example.com".into();
-        icon_job.needs_icon = true;
+        let domain = "meta-budget.example.com";
 
-        let result = collect(&Fake(HashMap::from_iter(entries)), &icon_job).await;
+        let result = collect_images(&Fake(HashMap::from_iter(entries)), domain)
+            .await
+            .unwrap();
         assert_eq!(result.icon.map(|icon| icon.bytes), Some(fallback_bytes));
     }
 
@@ -1420,10 +1401,8 @@ mod tests {
                     },
                 ),
             ]));
-            let mut j = job();
-            j.domain = "roles.example.com".into();
-            j.needs_icon = true;
-            let result = collect(&fake, &j).await;
+            let domain = "roles.example.com";
+            let result = collect_images(&fake, domain).await.unwrap();
             assert_eq!(result.icon.is_some(), icon, "icon role for {html}");
             assert_eq!(result.header.is_some(), header, "header role for {html}");
         }

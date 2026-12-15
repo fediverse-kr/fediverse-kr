@@ -19,7 +19,17 @@ impl Database {
         // or nonexistent site. No second visibility query or remote HTTP call.
         // Domain is unique: take the newest window in SQL, reverse only that bounded page.
         let rows = sites::table
-            .left_join(checks::table.on(checks::site_id.eq(sites::id)))
+            .left_join(checks::table.on(checks::site_id.eq(sites::id).and(
+                checks::is_alive.or(checks::status_code.is_null()).or(
+                    checks::status_code.ne_all([
+                        Some(401),
+                        Some(403),
+                        Some(407),
+                        Some(429),
+                        Some(451),
+                    ]),
+                ),
+            )))
             .filter(sites::domain.eq(domain))
             .filter(sites::is_hidden.eq(false))
             .filter(sites::is_force_hidden.eq(false))

@@ -35,14 +35,15 @@ pub struct Observation {
     pub status: Option<i32>,
     pub health_error: Option<String>,
     pub checked_at: DateTime<Utc>,
-    /// First failed root observation when this check needed confirmation.
+    /// First failed NodeInfo observation when this check needed confirmation.
     pub first_failed_at: Option<DateTime<Utc>>,
     pub nodeinfo: Option<NodeInfo>,
     pub nodeinfo_error: Option<String>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct SiteImages {
     pub icon: Option<Icon>,
     pub header: Option<Icon>,
-    /// True only when the bounded icon collection phase completed.
-    pub icon_collection_complete: bool,
 }
 impl Observation {
     pub fn failed(error: &str) -> Self {
@@ -55,9 +56,6 @@ impl Observation {
             first_failed_at: None,
             nodeinfo: None,
             nodeinfo_error: None,
-            icon: None,
-            header: None,
-            icon_collection_complete: false,
         }
     }
 }

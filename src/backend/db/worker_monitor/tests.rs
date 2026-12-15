@@ -504,3 +504,47 @@ async fn worker_overview_rechecks_role_after_waiting_for_a_concurrent_revoke() {
     );
     fixture.clean().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+async fn closure_review_needs_continuous_confirmed_evidence_and_current_role() {
+    let mut fx = Fixture::new().await;
+    let site = fx.site("long", false, false).await;
+    let mut conn = fx.db.pool.get().await.unwrap();
+    diesel::sql_query(r#"WITH moments AS (SELECT now() - interval '15 days 30 minutes' AS healthy, now() - interval '15 days' AS first),
+seed AS (INSERT INTO directory_observations(site_id,is_alive,checked_at,health_error,nodeinfo_checked_at)
+SELECT $1,false,first+interval '15 days','nodeinfo_network_error',healthy FROM moments RETURNING site_id),
+good AS (INSERT INTO directory_health_checks(job_id,site_id,is_alive,status_code,checked_at)
+SELECT gen_random_uuid(),site_id,true,200,healthy FROM seed CROSS JOIN moments),
+jobs AS (INSERT INTO directory_jobs(id,site_id,state,scheduled_at,completed_at,attempts,last_error)
+SELECT gen_random_uuid(),site_id,'complete',t,t,1,'nodeinfo_network_error' FROM seed CROSS JOIN moments CROSS JOIN LATERAL generate_series(first,first+interval '15 days',interval '5 minutes') t RETURNING id,site_id,scheduled_at)
+INSERT INTO directory_health_checks(job_id,site_id,is_alive,checked_at,error)
+SELECT id,site_id,false,scheduled_at,'nodeinfo_network_error' FROM jobs"#).bind::<SqlUuid,_>(site).execute(&mut conn).await.unwrap();
+    assert_eq!(
+        fx.db.closure_review(&fx.member).await,
+        Err(Error::Forbidden)
+    );
+    let rows = fx.db.closure_review(&fx.admin).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].site_id, site.to_string());
+    for sql in [
+        "UPDATE directory_sites SET is_closed=true WHERE id=$1",
+        "UPDATE directory_sites SET is_force_hidden=true WHERE id=$1",
+        "UPDATE directory_sites SET health_gap_at=now() WHERE id=$1",
+        "UPDATE directory_observations SET is_alive=true WHERE site_id=$1",
+        "UPDATE directory_observations SET checked_at=now()-interval '1 hour' WHERE site_id=$1",
+        "UPDATE directory_health_checks SET status_code=403 WHERE site_id=$1 AND checked_at BETWEEN now()-interval '3 days' AND now()-interval '2 days'",
+        "UPDATE directory_health_checks SET error='network_error' WHERE site_id=$1 AND NOT is_alive",
+        "DELETE FROM directory_health_checks WHERE site_id=$1 AND checked_at BETWEEN now()-interval '3 days' AND now()-interval '2 days'",
+        "INSERT INTO directory_jobs(id,site_id,state,scheduled_at,completed_at,last_error) VALUES(gen_random_uuid(),$1,'complete',now()-interval '2 days 11 seconds',now()-interval '2 days 11 seconds','nodeinfo_unavailable')",
+        "DELETE FROM directory_health_checks WHERE site_id=$1 AND is_alive",
+    ] {
+        diesel::sql_query("BEGIN").execute(&mut conn).await.unwrap();
+        diesel::sql_query(sql).bind::<SqlUuid,_>(site).execute(&mut conn).await.unwrap();
+        let row=diesel::sql_query(include_str!("closure.sql")).get_result::<JsonRow>(&mut conn).await.unwrap();
+        assert_eq!(row.value,"[]","{sql}");
+        diesel::sql_query("ROLLBACK").execute(&mut conn).await.unwrap();
+    }
+    drop(conn);
+    fx.clean().await;
+}

@@ -125,7 +125,7 @@ impl Database {
                     ))
                     .execute(c)
                     .await?;
-                super::directory::store_observation(c, Uuid::new_v4(), id, observed, false, false)
+                super::directory::store_observation(c, Uuid::new_v4(), id, observed)
                     .await
                     .map_err(|_| Error::Unavailable)?;
                 diesel::insert_into(jobs::table)

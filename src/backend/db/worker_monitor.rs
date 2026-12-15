@@ -43,11 +43,11 @@ job_issues AS (SELECT count(*)::bigint AS total,coalesce(jsonb_agg(jsonb_build_o
 'site_id',site_id::text,'domain',domain,'scheduled_at',scheduled_at,'attempts',attempts,'kind',kind\
 ) ORDER BY scheduled_order DESC,id DESC) FILTER (WHERE ordinal<=$1), '[]'::jsonb) AS rows \
 FROM (SELECT *,row_number() OVER (ORDER BY scheduled_order DESC,id DESC) AS ordinal FROM job_rows) r),\
-site_rows AS (SELECT o.site_id,s.domain,o.checked_at AS checked_order,\
-to_char(o.checked_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS checked_at,o.is_alive AS alive,o.status_code,\
-(o.nodeinfo_error IS NOT NULL) AS nodeinfo_failed \
-FROM directory_observations o JOIN directory_sites s ON s.id=o.site_id \
-WHERE NOT s.is_closed AND (NOT o.is_alive OR o.nodeinfo_error IS NOT NULL)),\
+site_rows AS (SELECT s.id AS site_id,s.domain,coalesce(s.health_gap_at,o.checked_at) AS checked_order,\
+to_char(coalesce(s.health_gap_at,o.checked_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS checked_at,coalesce(o.is_alive,false) AS alive,CASE WHEN s.health_gap_at IS NULL THEN o.status_code END AS status_code,\
+(s.health_gap_at IS NOT NULL OR o.nodeinfo_error IS NOT NULL OR coalesce(o.status_code IN (401,403,407,429,451),false)) AS nodeinfo_failed \
+FROM directory_sites s LEFT JOIN directory_observations o ON s.id=o.site_id \
+WHERE NOT s.is_closed AND (s.health_gap_at IS NOT NULL OR NOT o.is_alive OR o.nodeinfo_error IS NOT NULL)),\
 site_issues AS (SELECT count(*)::bigint AS total,coalesce(jsonb_agg(jsonb_build_object(\
 'site_id',site_id::text,'domain',domain,'checked_at',checked_at,'alive',alive,'status_code',status_code,'nodeinfo_failed',nodeinfo_failed\
 ) ORDER BY checked_order DESC,site_id DESC) FILTER (WHERE ordinal<=$1), '[]'::jsonb) AS rows \
@@ -60,6 +60,48 @@ SELECT jsonb_build_object(\
 )::text AS value FROM captured CROSS JOIN queue CROSS JOIN job_issues CROSS JOIN site_issues";
 
 impl Database {
+    pub async fn closure_review(
+        &self,
+        session: &AuthenticatedSession,
+    ) -> Result<Vec<crate::moderation::workers::ClosureReview>, Error> {
+        let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
+        (&mut *conn)
+            .build_transaction()
+            .read_committed()
+            .run(async move |conn| {
+                moderation::authorize(conn, session, false).await?;
+                let row = diesel::sql_query(include_str!("worker_monitor/closure.sql"))
+                    .get_result::<JsonRow>(conn)
+                    .await?;
+                serde_json::from_str(&row.value).map_err(|_| Error::Unavailable)
+            })
+            .await
+    }
+
+    pub async fn directory_exclusions(
+        &self,
+        session: &AuthenticatedSession,
+    ) -> Result<std::collections::HashSet<String>, Error> {
+        use super::schema::directory_sites as sites;
+        use diesel::QueryDsl;
+        let mut conn = self.pool.get().await.map_err(|_| Error::Unavailable)?;
+        (&mut *conn)
+            .build_transaction()
+            .read_committed()
+            .run(async move |conn| {
+                moderation::authorize(conn, session, false).await?;
+                let all = sites::table
+                    .select(sites::domain)
+                    .load::<String>(conn)
+                    .await?;
+                Ok(all
+                    .into_iter()
+                    .filter_map(|d| crate::backend::crawler::peers::normalize(&d))
+                    .collect())
+            })
+            .await
+    }
+
     pub async fn worker_overview(
         &self,
         session: &AuthenticatedSession,

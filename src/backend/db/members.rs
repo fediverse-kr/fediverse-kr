@@ -273,6 +273,42 @@ pub(super) async fn cleanup_expired(conn: &mut AsyncPgConnection) -> diesel::Que
     Ok(rates + challenges + sessions)
 }
 
+pub(super) async fn consume_attempt_on(
+    conn: &mut AsyncPgConnection,
+    scope: &str,
+    hash: &[u8],
+    limit: i32,
+) -> Result<(), AuthError> {
+    // Database time and one UPSERT retain atomic rate limits under racing requests.
+
+    let reset = rates::resets_at.le(now);
+    let next = case_when(reset, 1.into_sql::<Integer>())
+        .when(rates::attempts.ge(1_000_000), 1_000_000)
+        .otherwise(rates::attempts + 1);
+    let count = diesel::insert_into(rates::table)
+        .values((
+            rates::scope.eq(scope),
+            rates::key_hash.eq(hash),
+            rates::attempts.eq(1),
+            rates::resets_at.eq(now.into_sql::<Timestamptz>() + 15.minutes()),
+        ))
+        .on_conflict((rates::scope, rates::key_hash))
+        .do_update()
+        .set((
+            rates::attempts.eq(next),
+            rates::resets_at
+                .eq(case_when(reset, excluded(rates::resets_at)).otherwise(rates::resets_at)),
+        ))
+        .returning(rates::attempts)
+        .get_result::<i32>(conn)
+        .await?;
+    if count > limit {
+        Err(AuthError::RateLimited)
+    } else {
+        Ok(())
+    }
+}
+
 impl Database {
     pub(crate) async fn credentials_by_login(
         &self,
@@ -494,34 +530,8 @@ impl Database {
         limit: i32,
     ) -> Result<(), AuthError> {
         let mut conn = self.pool.get().await.map_err(|_| AuthError::Unavailable)?;
-        // Database time and one UPSERT retain atomic rate limits under racing requests.
         cleanup_rates(&mut conn, 128).await?;
-        let reset = rates::resets_at.le(now);
-        let next = case_when(reset, 1.into_sql::<Integer>())
-            .when(rates::attempts.ge(1_000_000), 1_000_000)
-            .otherwise(rates::attempts + 1);
-        let count = diesel::insert_into(rates::table)
-            .values((
-                rates::scope.eq(scope),
-                rates::key_hash.eq(hash),
-                rates::attempts.eq(1),
-                rates::resets_at.eq(now.into_sql::<Timestamptz>() + 15.minutes()),
-            ))
-            .on_conflict((rates::scope, rates::key_hash))
-            .do_update()
-            .set((
-                rates::attempts.eq(next),
-                rates::resets_at
-                    .eq(case_when(reset, excluded(rates::resets_at)).otherwise(rates::resets_at)),
-            ))
-            .returning(rates::attempts)
-            .get_result::<i32>(&mut conn)
-            .await?;
-        if count > limit {
-            Err(AuthError::RateLimited)
-        } else {
-            Ok(())
-        }
+        consume_attempt_on(&mut conn, scope, hash, limit).await
     }
     pub(crate) async fn cleanup_members(&self) -> Result<u64, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
@@ -561,7 +571,7 @@ impl Database {
                 challenges::profile_url.eq(actor.profile_url.as_deref().unwrap_or(&actor.id)),
                 challenges::outbox_url.eq(&actor.outbox),
                 challenges::actor_published_at.eq(actor.published),
-                challenges::expires_at.eq(now.into_sql::<Timestamptz>() + 30.minutes()),
+                challenges::expires_at.eq(now.into_sql::<Timestamptz>() + 10.minutes()),
             ))
             .returning(challenges::expires_at)
             .get_result(&mut conn)

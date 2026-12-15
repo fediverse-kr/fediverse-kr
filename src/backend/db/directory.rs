@@ -6,7 +6,7 @@ use super::{
     },
     Database, StoreError,
 };
-use crate::backend::directory::{canonical_domain, CrawlJob, Observation};
+use crate::backend::directory::{canonical_domain, CrawlJob, Observation, SiteImages};
 use diesel::{
     dsl::{case_when, exists, not, now},
     pg::expression::extensions::IntervalDsl,
@@ -97,21 +97,19 @@ fn icon_quality(mime: &str, bytes: &[u8]) -> Option<(u8, u64)> {
     }
 }
 
-fn icon_improves(new_mime: &str, new_bytes: &[u8], old_mime: &str, old_bytes: &[u8]) -> bool {
+fn can_refresh_icon(new_mime: &str, new_bytes: &[u8], old_mime: &str, old_bytes: &[u8]) -> bool {
     matches!(
         (icon_quality(new_mime, new_bytes), icon_quality(old_mime, old_bytes)),
-        (Some(new), Some(old)) if new > old
+        (Some(new), Some(old)) if new >= old && new_bytes != old_bytes
     )
 }
 
-/// authorization. Registration uses the same representation as background work.
+/// Registration uses the same representation as background work.
 pub(super) async fn store_observation(
     conn: &mut AsyncPgConnection,
     sample: Uuid,
     site: Uuid,
     result: &Observation,
-    replace_icon: bool,
-    mark_icon_collection: bool,
 ) -> Result<(), StoreError> {
     diesel::insert_into(health::table)
         .values((
@@ -160,13 +158,21 @@ pub(super) async fn store_observation(
             .execute(conn)
             .await?;
     }
-    let existing_icon = icons::table
-        .find(site)
-        .select((icons::mime, icons::bytes))
-        .first::<(String, Vec<u8>)>(conn)
-        .await
-        .optional()?;
+    Ok(())
+}
+
+async fn store_images(
+    conn: &mut AsyncPgConnection,
+    site: Uuid,
+    result: &SiteImages,
+) -> Result<(), StoreError> {
     if let Some(icon) = &result.icon {
+        let existing_icon = icons::table
+            .find(site)
+            .select((icons::mime, icons::bytes))
+            .first::<(String, Vec<u8>)>(conn)
+            .await
+            .optional()?;
         if icon_quality(icon.mime, &icon.bytes).is_some() {
             match existing_icon {
                 None => {
@@ -182,8 +188,7 @@ pub(super) async fn store_observation(
                         .await?;
                 }
                 Some((old_mime, old_bytes))
-                    if replace_icon
-                        && icon_improves(icon.mime, &icon.bytes, &old_mime, &old_bytes) =>
+                    if can_refresh_icon(icon.mime, &icon.bytes, &old_mime, &old_bytes) =>
                 {
                     diesel::update(icons::table.find(site))
                         .set((
@@ -207,7 +212,8 @@ pub(super) async fn store_observation(
                 .await
                 .optional()?;
             let replace = existing.as_ref().is_none_or(|(mime, bytes)| {
-                replace_icon && header_quality(mime, bytes).is_some_and(|old| quality > old)
+                header.bytes != *bytes
+                    && header_quality(mime, bytes).is_some_and(|old| quality >= old)
             });
             if replace {
                 diesel::insert_into(headers::table)
@@ -228,16 +234,14 @@ pub(super) async fn store_observation(
             }
         }
     }
-    if mark_icon_collection {
-        diesel::update(sites::table.find(site))
-            .set(sites::icon_collection_version.eq(2i16))
-            .execute(conn)
-            .await?;
-        diesel::update(icons::table.find(site))
-            .set(icons::collection_version.eq(2i16))
-            .execute(conn)
-            .await?;
-    }
+    diesel::update(sites::table.find(site))
+        .set(sites::icon_collection_version.eq(2i16))
+        .execute(conn)
+        .await?;
+    diesel::update(icons::table.find(site))
+        .set(icons::collection_version.eq(2i16))
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -261,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_icon_replacement_requires_a_verified_quality_improvement() {
+    fn automatic_icon_refresh_preserves_quality() {
         use std::io::Cursor;
         fn png(width: u32, height: u32) -> Vec<u8> {
             let mut bytes = Vec::new();
@@ -273,9 +277,14 @@ mod tests {
 
         let large = png(512, 512);
         let small = png(32, 32);
-        assert!(icon_improves("image/png", &large, "image/png", &small));
-        assert!(!icon_improves("image/png", &small, "image/png", &large));
-        assert!(!icon_improves("image/png", &small, "image/png", b"legacy"));
+        assert!(can_refresh_icon("image/png", &large, "image/png", &small));
+        assert!(!can_refresh_icon("image/png", &small, "image/png", &large));
+        assert!(!can_refresh_icon(
+            "image/png",
+            &small,
+            "image/png",
+            b"legacy"
+        ));
     }
 
     #[tokio::test]
@@ -393,16 +402,26 @@ mod tests {
                 ..Default::default()
             }),
             nodeinfo_error: None,
+        };
+        let images = SiteImages {
             icon: Some(Icon {
                 mime: "image/png",
                 bytes: valid_png(),
             }),
             header: None,
-            icon_collection_complete: true,
         };
-        assert!(!db.finish_site(&first, &result).await.unwrap());
-        assert!(db.finish_site(&recovered, &result).await.unwrap());
-        assert!(!db.finish_site(&recovered, &result).await.unwrap());
+        assert!(!db
+            .finish_site_result(&first, Ok(&result), Some(Ok(&images)))
+            .await
+            .unwrap());
+        assert!(db
+            .finish_site_result(&recovered, Ok(&result), Some(Ok(&images)))
+            .await
+            .unwrap());
+        assert!(!db
+            .finish_site_result(&recovered, Ok(&result), Some(Ok(&images)))
+            .await
+            .unwrap());
         assert_eq!(
             health::table
                 .filter(health::site_id.eq(site))
@@ -734,8 +753,24 @@ impl Database {
         // The database clock controls both the cooldown and the unique time slot.
         // A successful retry also fills its normal half-hour slot.
         let stamp = now.into_sql::<Timestamptz>();
+        let denied = observations::status_code.nullable().eq_any([
+            Some(401),
+            Some(403),
+            Some(407),
+            Some(429),
+            Some(451),
+        ]);
+        let outage = sites::health_gap_at
+            .is_null()
+            .and(denied.is_distinct_from(true))
+            .and(observations::is_alive.nullable().eq(false))
+            .and(
+                observations::nodeinfo_error
+                    .nullable()
+                    .is_distinct_from(Some("nodeinfo_unavailable")),
+            );
         let slot = case_when(
-            observations::is_alive.nullable().eq(false),
+            outage.clone(),
             date_bin(
                 5.minutes(),
                 stamp,
@@ -758,12 +793,9 @@ impl Database {
             .left_join(observations::table.on(observations::site_id.eq(sites::id)))
             .filter(sites::is_closed.eq(false))
             .filter(
-                observations::is_alive
+                outage.is_distinct_from(true).or(observations::checked_at
                     .nullable()
-                    .is_distinct_from(false)
-                    .or(observations::checked_at
-                        .nullable()
-                        .le((stamp - 5.minutes()).nullable())),
+                    .le((stamp - 5.minutes()).nullable())),
             )
             .filter(not(exists(already_scheduled)))
             .filter(not(exists(active)))
@@ -825,13 +857,18 @@ impl Database {
                 // Keep site metadata and lease acquisition in one statement snapshot.
                 let site = sites::table.filter(sites::id.eq(jobs::site_id));
                 let domain = site.select(sites::domain).single_value().assume_not_null();
-                let needs_icon = jobs::owner_requested.or(exists(
-                    site.filter(sites::icon_collection_version.lt(2_i16)),
-                ));
+                let needs_icon = jobs::owner_requested
+                    .or(exists(site.filter(sites::next_image_check_at.le(now))));
                 let was_alive = exists(
                     observations::table
                         .filter(observations::site_id.eq(jobs::site_id))
-                        .filter(observations::is_alive),
+                        .filter(observations::is_alive.or(observations::status_code.eq_any([
+                            Some(401),
+                            Some(403),
+                            Some(407),
+                            Some(429),
+                            Some(451),
+                        ]))),
                 );
                 let claim = diesel::update(jobs::table.filter(jobs::id.nullable().eq(ready)))
                     .set((
@@ -874,26 +911,20 @@ impl Database {
             .await
     }
     /// Lease token and deadline fence late results from a previous worker.
+    #[cfg(test)]
     pub async fn finish_site(
         &self,
         job: &CrawlJob,
         result: &Observation,
     ) -> Result<bool, StoreError> {
-        self.finish_site_result(job, Ok(result)).await
+        self.finish_site_result(job, Ok(result), None).await
     }
 
-    pub async fn finish_site_without_observation(
-        &self,
-        job: &CrawlJob,
-        error: &'static str,
-    ) -> Result<bool, StoreError> {
-        self.finish_site_result(job, Err(error)).await
-    }
-
-    async fn finish_site_result(
+    pub(crate) async fn finish_site_result(
         &self,
         job: &CrawlJob,
         result: Result<&Observation, &'static str>,
+        images: Option<Result<&SiteImages, &'static str>>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.pool.get().await.map_err(|_| StoreError)?;
         (&mut *conn)
@@ -932,18 +963,48 @@ impl Database {
                 // Explicit owner requests may inspect a closed site once; they
                 // never reopen it or enable automatic periodic collection.
                 let usable = (!closed || owner_requested) && domain == job.domain;
-                if let (true, Ok(result)) = (usable, result) {
-                    let icon_collection_complete =
-                        job.needs_icon && result.icon_collection_complete;
-                    store_observation(
-                        conn,
-                        job.id,
-                        job.site_id,
-                        result,
-                        icon_collection_complete,
-                        icon_collection_complete,
-                    )
-                    .await?;
+                if usable {
+                    diesel::update(sites::table.find(job.site_id))
+                        .filter(
+                            sites::health_gap_at
+                                .is_not_null()
+                                .or(result.is_err().into_sql::<diesel::sql_types::Bool>()),
+                        )
+                        .set(sites::health_gap_at.eq(result.is_err().then(chrono::Utc::now)))
+                        .execute(conn)
+                        .await?;
+                    match result {
+                        Ok(observation) => {
+                            store_observation(conn, job.id, job.site_id, observation).await?
+                        }
+                        Err("nodeinfo_unavailable") => {
+                            // Keep the last confirmed state for incident transitions. No
+                            // sample, alert, or fabricated recovery on an observation gap.
+                            diesel::update(observations::table.find(job.site_id))
+                                .set(observations::nodeinfo_error.eq("nodeinfo_unavailable"))
+                                .execute(conn)
+                                .await?;
+                        }
+                        Err(_) => {}
+                    }
+                    if let (true, Some(attempt)) = (job.needs_icon, images) {
+                        if let Ok(images) = attempt {
+                            store_images(conn, job.site_id, images).await?;
+                        }
+                        // Even an empty, blocked or timed-out homepage consumes this
+                        // refresh. Never turn a failed GET into half-hourly retries.
+                        let delay = rand::Rng::gen_range(
+                            &mut rand::thread_rng(),
+                            28 * 24 * 60..32 * 24 * 60,
+                        );
+                        diesel::update(sites::table.find(job.site_id))
+                            .set(
+                                sites::next_image_check_at
+                                    .eq(now.into_sql::<Timestamptz>() + delay.minutes()),
+                            )
+                            .execute(conn)
+                            .await?;
+                    }
                 }
                 diesel::update(jobs::table.find(job.id))
                     .set((
@@ -956,7 +1017,8 @@ impl Database {
                                 Ok(result) => result
                                     .health_error
                                     .as_deref()
-                                    .or(result.nodeinfo_error.as_deref()),
+                                    .or(result.nodeinfo_error.as_deref())
+                                    .or_else(|| images.and_then(Result::err)),
                                 Err(error) => Some(error),
                             }
                         } else {

@@ -59,7 +59,7 @@ pub(super) fn active_filters(
             "yes" => "최근 응답 확인",
             "no" => "최근 응답 없음",
             "closed" => "운영 종료",
-            _ => "아직 확인 전",
+            _ => "확인 전·확인 불가",
         };
         add(format!("응답 상태: {label}"), |q| {
             q.alive = "all".into()

@@ -83,8 +83,7 @@ pub fn BackofficePage(
                 h1 { "{title}" }
                 p { "{description}" }
             }
-            details { class: "backoffice-mobile-sections",
-                summary { "영역 이동 · {section.label()}" }
+            div { class: "backoffice-mobile-sections",
                 SectionLinks { active: section, mobile: true }
             }
             div { class: "backoffice-workspace",
@@ -153,8 +152,8 @@ mod tests {
         ] {
             assert!(html.contains(&format!("href=\"{href}\"")), "{html}");
         }
-        assert!(html.contains("<details"), "{html}");
-        assert!(html.contains("<summary"), "{html}");
+        assert!(!html.contains("<details"), "{html}");
+        assert!(html.contains("backoffice-nav-mobile"), "{html}");
         assert!(html.contains("id=\"test-child\""), "{html}");
     }
 }

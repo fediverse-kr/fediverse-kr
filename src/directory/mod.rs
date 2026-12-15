@@ -166,6 +166,7 @@ impl PublicSite {
             match self.alive {
                 Some(true) => "최근 응답 확인",
                 Some(false) => "최근 응답 없음",
+                None if self.checked_at.is_some() => "응답 확인 불가",
                 None => "아직 확인 전",
             }
         }

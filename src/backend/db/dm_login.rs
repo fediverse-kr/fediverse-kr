@@ -38,7 +38,7 @@ use member_dm_logins as flows;
 
 use super::api_login::member_api_logins as dm_api_logins;
 
-const MAX_ATTEMPTS: i32 = 8;
+const MAX_ATTEMPTS: i32 = 5;
 
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = member_dm_logins)]
@@ -176,7 +176,9 @@ impl Database {
                 if row.created_at > now {
                     return Err(FlowError::InvalidChallenge);
                 }
-                if row.expires_at <= now {
+                if row.expires_at <= now
+                    || now - row.created_at >= crate::backend::dm_login::CODE_LIFETIME
+                {
                     return Err(FlowError::Expired);
                 }
                 if row.claimed_at.is_some() || row.consumed_at.is_some() {
@@ -184,6 +186,17 @@ impl Database {
                 }
                 if row.attempts >= MAX_ATTEMPTS {
                     return Err(FlowError::RateLimited);
+                }
+                // Actor budget survives reissue and browser changes. Serialize its
+                // count with the comparison, including unsuccessful guesses.
+                let key = api_login::hash(&format!("dm-login:verify:{}", row.actor_url));
+                match super::members::consume_attempt_on(conn, "challenge_verify", &key, 10).await {
+                    Ok(()) => (),
+                    Err(auth::AuthError::RateLimited) => return Ok(Err(FlowError::RateLimited)),
+                    Err(_) => return Err(FlowError::Unavailable),
+                }
+                if row.expires_at <= Utc::now() {
+                    return Ok(Err(FlowError::Expired));
                 }
                 if !same_hash(&row.code_hash, code_hash) {
                     let attempts = row.attempts.saturating_add(1);

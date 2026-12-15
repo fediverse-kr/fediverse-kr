@@ -41,7 +41,7 @@ client.verify_public_post(&actor, code, issued_at).await
 4. 최근 공개 `Note` 또는 해당 계정이 작성한 `Create(Note)`만 인정한다. `Announce`, 다른 작성자, 복수 작성자, private 글, 게시일 누락, 인증 요청 이전 글, 미래 글은 제외한다.
 5. `attributedTo`와 Create의 `actor`가 정확히 actor ID와 일치해야 한다. Note ID 또한 같은 origin이어야 한다. Note의 `to` 또는 `cc`에 전체 공개 URI가 있어야 한다.
 6. HTML을 토큰화한 본문의 독립된 코드 토큰을 비교한다. 태그 속성·주석에 들어 있는 코드는 인정하지 않고 script/style/template 및 숨김 속성이 있는 글은 인증 후보에서 제외한다. 원격 HTML을 화면에 실행하거나 저장하지 않는다.
-7. 검증 수명 최대 30분, 최대 3 collection/page, 30 item, 12 object 역참조. 각 HTTP 요청 10초·256 KiB, 전체 계정 조회 20초·글 검증 30초 이내다.
+7. 사이트 인증 글은 10분 유효하며 라이브러리의 검증 수명 상한은 30분, 최대 3 collection/page, 30 item, 12 object 역참조. 각 HTTP 요청 10초·256 KiB, 전체 계정 조회 20초·글 검증 30초 이내다.
 
 공개 조회는 계정이 속한 서버의 HTTPS 응답을 권위로 삼는다. 원격 운영자가 자기 서버의 계정/글 데이터를 조작할 수 있다는 연합 시스템의 신뢰 한계를 지우지 않는다.
 

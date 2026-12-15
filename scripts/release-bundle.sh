@@ -30,11 +30,12 @@ dx --version 2>&1 | grep -E '(^|[^0-9.])0\.7\.10([^0-9.]|$)'
 rustup target add wasm32-unknown-unknown
 rustc -vV | grep -Fx "host: $host"
 cargo fetch --locked
-python3 scripts/generate-third-party-notices.py --cargo-about "$tools/cargo-about" \
-  --profile "$profile" --output-dir "$RUNNER_TEMP/notices"
 dx build --web --fullstack true --release --bin fediversekr2 --locked \
   --debug-symbols false 2>&1 | tee "$RUNNER_TEMP/dx.log"
 if grep -Eq '(^|[[:space:]])ERROR([[:space:]]|:)|wasm-opt.*(failed|error)' "$RUNNER_TEMP/dx.log"; then exit 1; fi
-git diff --exit-code -- Cargo.toml Cargo.lock
+# dx regenerates assets/tailwind.css. Hash the final inputs, not the pre-build CSS.
+git diff --exit-code --name-only -- . ':(exclude)assets/tailwind.css'
+python3 scripts/generate-third-party-notices.py --cargo-about "$tools/cargo-about" \
+  --profile "$profile" --output-dir "$RUNNER_TEMP/notices"
 python3 scripts/prepare-container-context.py --bundle "$PWD/target/dx/fediversekr2/release/web" \
   --notices "$RUNNER_TEMP/notices" --output "$RUNNER_TEMP/context"

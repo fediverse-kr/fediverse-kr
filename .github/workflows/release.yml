@@ -4,10 +4,15 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Retry an unpublished tag from main after a release-tooling fix
+        required: true
+        type: string
 
 permissions: {}
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 defaults:
@@ -16,10 +21,16 @@ defaults:
 
 env:
   IMAGE: ghcr.io/fediverse-kr/fediverse-kr
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   validate:
-    if: github.repository == 'fediverse-kr/fediverse-kr' && github.ref_type == 'tag' && github.event.deleted != true
+    if: >-
+      github.repository == 'fediverse-kr/fediverse-kr' && github.event.deleted != true &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -29,16 +40,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Require a finalized tag and a checked main commit
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           number='(0|[1-9][0-9]*)'
-          [[ "$GITHUB_REF_NAME" =~ ^v$number\.$number\.$number$ && ${#GITHUB_REF_NAME} -le 128 ]]
+          [[ "$RELEASE_TAG" =~ ^v$number\.$number\.$number$ && ${#RELEASE_TAG} -le 128 ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -c 'import os, runpy; runpy.run_path("scripts/check_docs.py")["check_versions"](os.environ["GITHUB_REF_NAME"])'
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA" \
-            | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success"'
+          revision=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            test "$revision" = "$GITHUB_SHA"
+          else
+            git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+            git diff --exit-code --no-renames --name-only "$revision" "$GITHUB_SHA" -- . \
+              ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release-bundle.sh' ':(exclude)scripts/release-image.sh'
+            git checkout --detach "$revision"
+          fi
+          python3 -c 'import os, runpy; runpy.run_path("scripts/check_docs.py")["check_versions"](os.environ["RELEASE_TAG"])'
+          for sha in $(printf '%s\n' "$revision" "$GITHUB_SHA" | sort -u); do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha" \
+              | jq -e --arg sha "$sha" '.workflow_runs[0] | .head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success"'
+          done
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+          printf 'RELEASE_SHA=%s\n' "$revision" >> "$GITHUB_ENV"
       - name: Check the locked dependency graphs
         run: |
           curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/deny.tar.gz"
@@ -54,9 +80,9 @@ jobs:
           done
       - name: Verify the remote tag
         run: &verify_tag |
-          commit=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" "$GITHUB_REF^{}" |
+          commit=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}" |
             awk '$2 ~ /\^\{\}$/ { peeled=$1; next } { direct=$1 } END { print (peeled ? peeled : direct) }')
-          test "$commit" = "$GITHUB_SHA"
+          test "$commit" = "$RELEASE_SHA"
 
   native:
     needs: validate
@@ -71,6 +97,7 @@ jobs:
           - { runner: ubuntu-24.04, arch: amd64, machine: x86_64 }
           - { runner: ubuntu-24.04-arm, arch: arm64, machine: aarch64 }
     env:
+      RELEASE_SHA: ${{ needs.validate.outputs.revision }}
       ARCH: ${{ matrix.arch }}
       MACHINE: ${{ matrix.machine }}
       CARGO_INCREMENTAL: '0'
@@ -83,13 +110,16 @@ jobs:
         run: |
           test "$(uname -m)" = "$MACHINE"
           git init -q
-          git fetch --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          git checkout -q --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$RELEASE_SHA" "$GITHUB_SHA"
+          git checkout -q --detach "$RELEASE_SHA"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          for script in release-bundle.sh release-image.sh; do
+            git show "$GITHUB_SHA:scripts/$script" > "$RUNNER_TEMP/$script"
+          done
       - name: Build the fullstack bundle, notices and runtime-only context
-        run: bash scripts/release-bundle.sh
+        run: bash "$RUNNER_TEMP/release-bundle.sh"
       - name: Build and test the native runtime with disposable PostgreSQL
-        run: bash scripts/release-image.sh
+        run: bash "$RUNNER_TEMP/release-image.sh"
       - name: Verify the remote tag
         run: *verify_tag
       - name: Stage only the tested OCI manifest by digest
@@ -107,7 +137,9 @@ jobs:
           printf '%s=%s\n' "$ARCH" "$digest" >> "$GITHUB_OUTPUT"
 
   index:
-    needs: native
+    needs: [validate, native]
+    env:
+      RELEASE_SHA: ${{ needs.validate.outputs.revision }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -127,7 +159,7 @@ jobs:
           [[ $AMD64 =~ ^sha256:[a-f0-9]{64}$ && $ARM64 =~ ^sha256:[a-f0-9]{64}$ && $AMD64 != "$ARM64" ]]
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          version="$IMAGE:$GITHUB_REF_NAME"
+          version="$IMAGE:$RELEASE_TAG"
           inspect() { skopeo inspect --authfile "$HOME/.docker/config.json" --raw "docker://$version"; }
           verify() {
             jq -e --arg x "$AMD64" --arg a "$ARM64" '
@@ -147,25 +179,26 @@ jobs:
           printf 'digest=%s\n' "$digest" | tee -a "$GITHUB_OUTPUT"
 
   release:
-    needs: index
+    needs: [validate, index]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     env:
       DIGEST: ${{ needs.index.outputs.digest }}
+      RELEASE_SHA: ${{ needs.validate.outputs.revision }}
     steps:
       - name: Require anonymous GHCR access and matching digest
         run: |
           [[ $DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
-          if ! skopeo --command-timeout 30s inspect --no-creds --raw "docker://$IMAGE:$GITHUB_REF_NAME" >public.json; then
+          if ! skopeo --command-timeout 30s inspect --no-creds --raw "docker://$IMAGE:$RELEASE_TAG" >public.json; then
             echo '::error::Check GHCR package visibility, then re-run only failed jobs.'
             exit 1
           fi
           test "$(skopeo manifest-digest public.json)" = "$DIGEST"
           for arch in amd64 arm64; do
             skopeo --override-os linux --override-arch "$arch" inspect --no-creds --config "docker://$IMAGE@$DIGEST" |
-              jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" '
+              jq -e --arg arch "$arch" --arg sha "$RELEASE_SHA" --arg tag "$RELEASE_TAG" '
                 .os == "linux" and .architecture == $arch and
                 .config.Labels["org.opencontainers.image.revision"] == $sha and
                 .config.Labels["org.opencontainers.image.version"] == $tag'
@@ -176,15 +209,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/changelog/$GITHUB_REF_NAME.md" -o source.md
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$RELEASE_SHA/docs/changelog/$RELEASE_TAG.md" -o source.md
           python3 - <<'PY' >notes.md
           import os, re
           from pathlib import Path
           from urllib.parse import urljoin
-          base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_REF_NAME']}/docs/changelog/"
+          base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['RELEASE_TAG']}/docs/changelog/"
           text = Path('source.md').read_text(encoding='utf-8')
           print(re.sub(r'\]\((\.{1,2}/[^)\s]+)\)', lambda m: '](' + urljoin(base, m[1]) + ')', text))
           PY
-          printf '\n이미지: `%s:%s`\n\n고정 이미지: `%s@%s`\n' "$IMAGE" "$GITHUB_REF_NAME" "$IMAGE" "$DIGEST" >>notes.md
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "fediverse.kr $GITHUB_REF_NAME" --notes-file notes.md
+          printf '\n이미지: `%s:%s`\n\n고정 이미지: `%s@%s`\n' "$IMAGE" "$RELEASE_TAG" "$IMAGE" "$DIGEST" >>notes.md
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "fediverse.kr $RELEASE_TAG" --notes-file notes.md

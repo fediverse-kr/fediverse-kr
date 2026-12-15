@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Package only the sanitized bundle. Test the exact OCI config before publication.
 set -euo pipefail
-: "${RUNNER_TEMP:?}" "${ARCH:?}" "${GITHUB_SHA:?}" "${GITHUB_REF_NAME:?}"
+: "${RUNNER_TEMP:?}" "${ARCH:?}" "${RELEASE_SHA:?}" "${RELEASE_TAG:?}"
 context="$RUNNER_TEMP/context"
 layout="$RUNNER_TEMP/oci"
 image=fediverse-kr:smoke
@@ -9,8 +9,8 @@ builder=$(docker buildx create --driver docker-container \
   --driver-opt image=docker.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c)
 docker buildx build --builder "$builder" --platform "linux/$ARCH" --network none --provenance=false \
   --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-  --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-  --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+  --label "org.opencontainers.image.revision=$RELEASE_SHA" \
+  --label "org.opencontainers.image.version=$RELEASE_TAG" \
   --output "type=oci,dest=$layout,tar=false" -f "$context/Containerfile" "$context"
 docker buildx rm "$builder"
 skopeo copy "oci:$layout" "docker-daemon:$image"

@@ -8,11 +8,11 @@
 - 고정된 소스 commit과 Cargo.lock, 같은 입력에서 빌드한 서버와 웹 자산.
 - 운영 노드에 맞는 Linux architecture와 불변 OCI digest.
 - 현재 의존성·자산에 대응하는 [제3자 고지](../docs/porting/third-party-notices.md).
-- 로컬 시험·브라우저·컨테이너 검증 결과, 복귀용 기존 이미지와 설정.
+- CI·브라우저·컨테이너 검증 결과, 복귀용 기존 이미지와 설정.
 
 [컨테이너 계약](container/README.md)의 준비 도구로 만든 context만 사용한다.
 소스, `.env`, DB 자료, 미디어 저장소를 이미지에 포함하지 않는다.
-GitHub는 공개 소스와 Issues/PR 용도이며, 빌드·검증·배포는 유지보수자 환경에서 수행한다.
+GitHub가 소스 정본이다. [태그 릴리스](../docs/github-contributions.md)에서 검증한 GHCR 이미지를 사용한다. 운영 환경에서 다시 빌드하지 않는다.
 
 ## 운영 입력
 
@@ -46,7 +46,7 @@ DB·파일·관계·키를 대조한 뒤 활성화한다. 합성 시험은 실�
 3. GitOps 원격의 정확한 변경을 확인하고 Flux가 적용하도록 한다.
 4. rollout, Pod의 실제 imageID, readiness와 restart 수를 확인한다.
 5. 공개 HTTPS의 `/healthz`, `/readyz`, SSR·자산·브라우저 hydration과 변경된 이용 흐름을 확인한다.
-6. 검증한 소스 tree만 공개 저장소에 동기화하고 원격 tree를 다시 대조한다.
+6. 릴리스 태그와 커밋, GHCR 인덱스와 실행 아키텍처의 이미지 다이제스트를 대조한다.
 
 새 버전에서 DB 쓰기가 발생했다면 이미지 복귀만을 데이터 복구라고 하지 않는다.
 실패·미수행 항목을 명시하고, 모든 항목의 증거가 확보되기 전 완료로 보고하지 않는다.

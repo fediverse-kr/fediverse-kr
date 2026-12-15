@@ -24,7 +24,7 @@ class Page(HTMLParser):
                 self.links.append(attrs[key])
 
 
-def check_versions():
+def check_versions(release_tag=None):
     package = tomllib.loads(Path('Cargo.toml').read_text())['package']
     version = package['version']
     lock = tomllib.loads(Path('Cargo.lock').read_text())['package']
@@ -33,16 +33,25 @@ def check_versions():
     notes = Path('docs/changelog')
     entries = []
     for path in notes.glob('*.md'):
-        if not re.fullmatch(r'v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}', path.stem):
-            raise SystemExit(f'Expected vX.Y.Z.md: {path}')
+        if not re.fullmatch(r'v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-unreleased)?', path.stem):
+            raise SystemExit(f'Expected vX.Y.Z.md or vX.Y.Z-unreleased.md: {path}')
         text = path.read_text().splitlines()
         if not text or text[0] != f'# {path.stem}' or not any(x.startswith('- ') for x in text):
             raise SystemExit(f'Missing version heading or change notes: {path}')
         entries.append(path.stem)
-    entries.sort(key=lambda v: tuple(map(int, v[1:].split('.'))), reverse=True)
+
+    def number(v):
+        return tuple(map(int, v[1:].removesuffix('-unreleased').split('.')))
+
+    entries.sort(key=number, reverse=True)
+    pending = [v for v in entries if v.endswith('-unreleased')]
+    if pending and (pending != entries[:1] or len(entries) < 2 or number(pending[0]) <= number(entries[1])):
+        raise SystemExit('Only one unreleased version, newer than every release, is allowed')
+    if release_tag is not None and (pending or release_tag != 'v' + version):
+        raise SystemExit('Tag must match the finalized application version')
     index = ['# 변경 기록', ''] + [f'- [{v}]({notes}/{v}.md)' for v in entries]
-    if entries[:1] != ['v' + version] or Path('changelog.md').read_text().splitlines() != index:
-        raise SystemExit(f'Index every change note once, newest first, starting with v{version}')
+    if entries[:len(pending) + 1] != pending + ['v' + version] or Path('changelog.md').read_text().splitlines() != index:
+        raise SystemExit(f'Index every change note once, newest first, with current release v{version}')
     return version
 
 

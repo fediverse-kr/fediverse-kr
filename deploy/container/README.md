@@ -4,6 +4,8 @@
 실행 파일/컨테이너에서 동작한다. PostgreSQL·프록시·브로커를 추가하거나 실제 운영
 서비스를 전환하는 설정이 아니다.
 
+공식 이미지는 [태그 릴리스](../../docs/github-contributions.md)에서 발행한다. 운영에서는 릴리스에 명시된 `ghcr.io/fediverse-kr/fediverse-kr` 다이제스트를 사용한다. 아래는 이미지를 직접 재현할 때의 절차다.
+
 ## 배포물 준비와 이미지 빌드
 
 같은 source/lock/assets에서 만든 `server`와 `public/` 전체를 사용한다.

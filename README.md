@@ -18,6 +18,10 @@ Rust와 Dioxus로 웹과 서버를 함께 만듭니다. PostgreSQL에 데이터�
 
 [로컬 실행](docs/development.md) · [기여하기](CONTRIBUTING.md) · [문서 안내](docs/README.md) · [CI 실행 결과](https://github.com/fediverse-kr/fediverse-kr/actions/workflows/ci.yml)
 
+## 컨테이너
+
+[GitHub Releases](https://github.com/fediverse-kr/fediverse-kr/releases)에서 버전별 변경 사항과 `ghcr.io/fediverse-kr/fediverse-kr` 이미지의 다이제스트를 확인하세요. Linux AMD64와 ARM64를 지원합니다. [실행 설정](deploy/RELEASE_HANDOFF.md)
+
 ## 라이선스
 
 프로젝트 코드는 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE)입니다. [제3자 자료](docs/licenses/assets-manifest.md)와 [기존 프로젝트](docs/licenses/phoenix-reference.MIT.txt)의 저작권과 고지는 별도로 유지합니다.

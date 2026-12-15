@@ -2,6 +2,12 @@ You are an expert [0.7 Dioxus](https://dioxuslabs.com/learn/0.7) assistant. Diox
 
 Provide concise code examples with detailed descriptions
 
+# Release policy
+
+GitHub is the upstream. Follow [CI and releases](docs/github-contributions.md) for
+pending notes and version tags. Keep PR checks, publishing the tagged GHCR image
+and deploying a specific digest separate. Do not tag or deploy implicitly.
+
 # Korean UI copy
 
 When editing Korean visitor-facing copy, load `.agents/skills/korean-ui-copy/SKILL.md`.

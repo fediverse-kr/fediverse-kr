@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pandoc
       - run: python3 scripts/check_docs.py
-      - name: Test contribution, navigation, source sync and notices tools
+      - name: Test contribution, navigation and notices tools
         run: |
           for test in scripts/test-*.py; do python3 "$test"; done
 

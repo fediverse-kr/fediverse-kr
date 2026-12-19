@@ -16,6 +16,9 @@ use std::{
 use url::Url;
 
 pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+/// Exact spellings of the public collection, as Mastodon accepts them:
+/// the full IRI and its JSON-LD compacted forms (e.g. Fedify's `as:Public`).
+const PUBLIC_AUDIENCES: [&str; 3] = [PUBLIC, "as:Public", "Public"];
 pub const MAX_CHALLENGE_AGE_MINUTES: i64 = 30;
 pub const MAX_PAGES: usize = 3;
 pub const MAX_ITEMS: usize = 30;
@@ -236,11 +239,16 @@ fn exact_actor(value: &Value, expected: &str) -> bool {
             .as_array()
             .is_some_and(|values| values.len() == 1 && values[0].as_str() == Some(expected))
 }
+fn is_public_audience(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|value| PUBLIC_AUDIENCES.contains(&value))
+}
 fn has_public(value: &Value) -> bool {
-    value.as_str() == Some(PUBLIC)
+    is_public_audience(value)
         || value
             .as_array()
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(PUBLIC)))
+            .is_some_and(|values| values.iter().any(is_public_audience))
 }
 fn parse_date(value: &Value) -> Option<DateTime<Utc>> {
     let date = DateTime::parse_from_rfc3339(value.as_str()?)
@@ -519,6 +527,59 @@ mod tests {
         cc["to"] = json!([]);
         cc["cc"] = json!([PUBLIC]);
         assert!(matching_note(&cc, &actor(), CODE, issued(), now()).is_some());
+    }
+
+    #[test]
+    fn accepts_only_exact_compacted_public_audience_forms() {
+        const FOLLOWERS: &str = "https://social.example.com/users/alice/followers";
+        for (to, cc) in [
+            (json!("as:Public"), json!(FOLLOWERS)),
+            (json!(["as:Public"]), json!([])),
+            (json!([]), json!(["Public"])),
+            (json!("Public"), Value::Null),
+            (json!(PUBLIC), Value::Null),
+        ] {
+            let mut public = note();
+            public["to"] = to.clone();
+            public["cc"] = cc.clone();
+            assert!(
+                matching_note(&public, &actor(), CODE, issued(), now()).is_some(),
+                "rejected to={to} cc={cc}"
+            );
+        }
+        for audience in [
+            json!("as:public"),
+            json!("as:Public "),
+            json!("https://example.com/as:Public"),
+            json!(["public", " Public"]),
+            json!(FOLLOWERS),
+            json!([FOLLOWERS]),
+        ] {
+            for field in ["to", "cc"] {
+                let mut private = note();
+                private["to"] = json!([]);
+                private[field] = audience.clone();
+                assert!(
+                    matching_note(&private, &actor(), CODE, issued(), now()).is_none(),
+                    "accepted {field}={audience}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_compacted_as_public_note_from_fedify_outbox() {
+        let transport = FakeTransport::new(json!({"type":"OrderedCollection", "orderedItems":[{
+            "type":"Note","id":"https://social.example.com/notes/01a29008",
+            "attributedTo":ACTOR,"to":"as:Public",
+            "cc":"https://social.example.com/users/alice/followers",
+            "published":"2026-09-12T11:59:30Z",
+            "content":format!("fediverse.kr 계정 소유 인증<br>{CODE}")}]}));
+        let proof = FederationClient::new(transport)
+            .verify_public_post_at(&actor(), CODE, issued(), now())
+            .await
+            .unwrap();
+        assert_eq!(proof.post_id(), "https://social.example.com/notes/01a29008");
     }
 
     #[test]

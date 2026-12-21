@@ -73,5 +73,5 @@ jobs:
           python3 scripts/check-contribution.py database
       - name: Test federation with and without publishing
         run: |
-          cargo test --locked --target x86_64-unknown-linux-gnu -p fedkr-federation --all-targets
+          cargo test --locked --target x86_64-unknown-linux-gnu -p ap-core -p fedkr-federation --all-targets
           cargo test --locked --target x86_64-unknown-linux-gnu -p fedkr-federation --all-targets --features publish

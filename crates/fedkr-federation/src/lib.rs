@@ -5,19 +5,21 @@
 //! Behavioral reference: fedkr-ref (MIT, copyright Fediverse.kr contributors 2025–2026).
 pub mod account_age;
 pub mod activitypub;
-pub mod http_signature;
 #[cfg(feature = "publish")]
 pub mod delivery;
+mod fetch_budget;
+pub mod http_signature;
+pub mod nodeinfo;
 pub mod profile;
+mod proof_fallback;
 #[cfg(feature = "publish")]
 pub mod publication;
-mod proof_fallback;
 pub mod transport;
 pub mod webfinger;
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroU8, sync::Arc};
 use transport::FederationTransport;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,9 +34,12 @@ pub enum FederationError {
     RedirectNotAllowed,
     BodyTooLarge,
     InvalidJson,
+    InvalidActivityDocument,
+    UnsupportedContext,
     InvalidWebFinger,
     InvalidActor,
     InvalidOutbox,
+    PageCycle,
     InvalidChallenge,
     ChallengeExpired,
     ProofNotFound,
@@ -104,13 +109,19 @@ pub struct FederationClient<T> {
     transport: T,
     creation_cache: Arc<account_age::CreationDateCache>,
     proof_discovery: Arc<proof_fallback::DiscoveryState>,
+    recent_item_limit: NonZeroU8,
 }
+
+/// Default number of recent items examined per public-post proof search.
+pub const DEFAULT_RECENT_ITEM_LIMIT: NonZeroU8 = NonZeroU8::new(10).unwrap();
+
 impl<T: FederationTransport> FederationClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
             creation_cache: Arc::new(account_age::CreationDateCache::new()),
             proof_discovery: Arc::new(proof_fallback::DiscoveryState::new()),
+            recent_item_limit: DEFAULT_RECENT_ITEM_LIMIT,
         }
     }
     pub fn new_shared(transport: T) -> Self {
@@ -118,7 +129,15 @@ impl<T: FederationTransport> FederationClient<T> {
             transport,
             creation_cache: account_age::shared_cache(),
             proof_discovery: proof_fallback::shared_state(),
+            recent_item_limit: DEFAULT_RECENT_ITEM_LIMIT,
         }
+    }
+    /// Set the maximum recent-item window (1..=255) for both AP and native
+    /// proof discovery. Separate page, byte, time and native candidate limits
+    /// still apply.
+    pub fn with_recent_item_limit(mut self, limit: NonZeroU8) -> Self {
+        self.recent_item_limit = limit;
+        self
     }
     pub async fn resolve_account(&self, handle: &str) -> Result<ResolvedActor, FederationError> {
         self.resolve_account_mode(handle, true).await
@@ -140,7 +159,13 @@ impl<T: FederationTransport> FederationClient<T> {
         let account = webfinger::AccountHandle::parse(handle)?;
         let actor = tokio::time::timeout_at(deadline, async {
             let actor_url = webfinger::lookup(&self.transport, &account).await?;
-            activitypub::fetch_actor(&self.transport, &account, &actor_url).await
+            activitypub::fetch_actor(
+                &self.transport,
+                &mut fetch_budget::FetchBudget::new(self.recent_item_limit),
+                &account,
+                &actor_url,
+            )
+            .await
         })
         .await
         .map_err(|_| FederationError::Timeout)??;
@@ -150,11 +175,7 @@ impl<T: FederationTransport> FederationClient<T> {
             actor
         })
     }
-    pub async fn creation_date_for(
-        &self,
-        actor_url: &str,
-        handle: &str,
-    ) -> Option<DateTime<Utc>> {
+    pub async fn creation_date_for(&self, actor_url: &str, handle: &str) -> Option<DateTime<Utc>> {
         transport::safe_url(actor_url).ok()?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let account = webfinger::AccountHandle::parse(handle).ok()?;
@@ -215,9 +236,13 @@ impl<T: FederationTransport> FederationClient<T> {
             if actor_url.as_str() != actor.id {
                 return Err(FederationError::InvalidActor);
             }
-            let current = activitypub::fetch_actor(&self.transport, &account, &actor_url).await?;
+            let mut budget = fetch_budget::FetchBudget::new(self.recent_item_limit);
+            let current =
+                activitypub::fetch_actor(&self.transport, &mut budget, &account, &actor_url)
+                    .await?;
             let post_id = match activitypub::find_public_proof(
                 &self.transport,
+                &mut budget,
                 &current,
                 code,
                 issued_at,
@@ -230,6 +255,7 @@ impl<T: FederationTransport> FederationClient<T> {
                 // discovery. Never bypass AP errors, rate limits or scan budgets.
                 Err(FederationError::ProofNotFound) => match proof_fallback::find(
                     &self.transport,
+                    &mut budget,
                     &current,
                     code,
                     issued_at,
@@ -268,8 +294,8 @@ mod proof_fallback_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{fixture_ap_document, DocumentFuture, JsonFuture};
     use serde_json::json;
-    use crate::transport::JsonFuture;
     use url::Url;
 
     #[tokio::test]
@@ -278,6 +304,16 @@ mod tests {
         const ACTOR: &str = "https://social.example.com/users/alice";
         struct Fixture;
         impl FederationTransport for Fixture {
+            fn get_ap_document<'a>(
+                &'a self,
+                url: &'a Url,
+                signed: bool,
+                max_bytes: usize,
+            ) -> DocumentFuture<'a> {
+                Box::pin(async move {
+                    fixture_ap_document(url, &self.get_json(url, signed).await?, max_bytes)
+                })
+            }
             fn get_json<'a>(&'a self, url: &'a Url, _: bool) -> JsonFuture<'a> {
                 Box::pin(async move {
                     Ok(match url.path() {

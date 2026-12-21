@@ -404,7 +404,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::backend::db::fixtures;
     use crate::backend::federation::{
-        transport::{FederationTransport, JsonFuture},
+        transport::{DocumentFuture, FederationTransport, JsonFuture, RawDocument, MAX_AP_BODY_BYTES},
         FederationClient, FederationError,
     };
     use serde_json::{json, Value};
@@ -415,6 +415,24 @@ pub(crate) mod tests {
         docs: HashMap<String, Value>,
     }
     impl FederationTransport for FakeTransport {
+        fn get_ap_document<'a>(
+            &'a self,
+            url: &'a Url,
+            signed: bool,
+            max_bytes: usize,
+        ) -> DocumentFuture<'a> {
+            Box::pin(async move {
+                let bytes = serde_json::to_vec(&self.get_json(url, signed).await?).unwrap();
+                if bytes.len() > max_bytes.min(MAX_AP_BODY_BYTES) {
+                    return Err(FederationError::BodyTooLarge);
+                }
+                Ok(RawDocument {
+                    url: url.clone(),
+                    media_type: Some("application/activity+json".into()),
+                    bytes,
+                })
+            })
+        }
         fn get_json<'a>(&'a self, url: &'a Url, _: bool) -> JsonFuture<'a> {
             Box::pin(async move {
                 self.docs

@@ -37,7 +37,14 @@ pub fn parse(actor: &Value) -> ActorMedia {
     let mut emojis = Vec::new();
     if let Some(tags) = actor["tag"].as_array() {
         for tag in tags {
-            if tag["type"] != "Emoji" {
+            if !matches!(
+                tag["type"].as_str(),
+                Some(
+                    "Emoji"
+                        | "http://joinmastodon.org/ns#Emoji"
+                        | "https://joinmastodon.org/ns#Emoji"
+                )
+            ) {
                 continue;
             }
             let Some(name) = tag["name"]

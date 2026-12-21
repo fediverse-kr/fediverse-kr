@@ -241,15 +241,10 @@ async fn lookup_inner<T: FederationTransport>(
             cache.store(key, CacheValue::NoDate);
         }
         Err(error) if !native_can_continue(&error, &gate) => return None,
-        Err(error)
-            if matches!(
-                error,
-                super::FederationError::HttpStatus(404 | 405 | 501)
-                    | super::FederationError::InvalidJson
-            ) =>
-        {
-            cache.store(key, CacheValue::NoDate)
-        }
+        Err(
+            super::FederationError::HttpStatus(404 | 405 | 501)
+            | super::FederationError::InvalidJson,
+        ) => cache.store(key, CacheValue::NoDate),
         Err(_) => {}
     }
     None

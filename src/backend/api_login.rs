@@ -1,6 +1,7 @@
 //! API approval is an alternative proof, never a fabricated ActivityPub post.
 //! All remote writes are opt-in. User access tokens live only during verification.
 use super::federation::{
+    nodeinfo,
     transport::{pinned_request, safe_url, HttpTransport, MAX_BODY_BYTES},
     webfinger::{self, AccountHandle},
 };
@@ -475,38 +476,25 @@ async fn check_compatible_server(
     origin: &str,
     product: &str,
 ) -> Result<(), Error> {
+    let base = safe_url(origin).map_err(|_| Error::UnsupportedServer)?;
     let discovery = network
-        .json(origin, "/.well-known/nodeinfo", None, None)
+        .json(origin, nodeinfo::DISCOVERY_PATH, None, None)
         .await?;
-    let links = discovery["links"]
-        .as_array()
-        .ok_or(Error::UnsupportedServer)?;
-    let link = links
-        .iter()
-        .find(|link| {
-            matches!(
-                link["rel"].as_str(),
-                Some(
-                    "http://nodeinfo.diaspora.software/ns/schema/2.1"
-                        | "http://nodeinfo.diaspora.software/ns/schema/2.0"
-                )
-            )
-        })
-        .ok_or(Error::UnsupportedServer)?;
-    let url = safe_url(link["href"].as_str().ok_or(Error::UnsupportedServer)?)
-        .map_err(|_| Error::UnsupportedServer)?;
     // No cross-origin discovery or redirects during login.
-    if url.origin().ascii_serialization() != origin || url.query().is_some() {
-        return Err(Error::UnsupportedServer);
-    }
-    let data = network.json(origin, url.path(), None, None).await?;
-    let info = super::crawler::parse_nodeinfo(&data).map_err(|_| Error::UnsupportedServer)?;
-    if info.software.as_deref() != Some(product) {
+    let link = nodeinfo::select_link(&discovery, nodeinfo::LinkPolicy::SameOrigin(&base))
+        .map_err(|_| Error::UnsupportedServer)?;
+    let data = network.json(origin, link.url.path(), None, None).await?;
+    let info = nodeinfo::Document::parse(&data).map_err(|_| Error::UnsupportedServer)?;
+    if info.software.name.as_deref() != Some(product) {
         return Err(Error::UnsupportedServer);
     }
     if product == "gotosocial" {
         // Before 0.19, apparently read-only tokens actually had full permissions.
-        let version = info.version.as_deref().ok_or(Error::UnsupportedServer)?;
+        let version = info
+            .software
+            .version
+            .as_deref()
+            .ok_or(Error::UnsupportedServer)?;
         let version = semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
             .map_err(|_| Error::UnsupportedServer)?;
         if version < semver::Version::new(0, 19, 0) || !version.pre.is_empty() {
@@ -726,6 +714,107 @@ pub(crate) mod integration_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct NodeInfoNetwork {
+        discovery: Value,
+        document: Value,
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl NodeInfoNetwork {
+        fn new(preferred: &str, version: &str) -> Self {
+            Self {
+                discovery: json!({"links":[
+                    {"rel":nodeinfo::Version::V2_0.relation(),
+                     "href":"https://social.example.org/old"},
+                    {"rel":nodeinfo::Version::V2_1.relation(),"href":preferred}
+                ]}),
+                document: json!({"version":"2.1","software":{
+                    "name":"gotosocial","version":version
+                }}),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Network for NodeInfoNetwork {
+        async fn lookup(&self, _: &AccountHandle) -> Result<url::Url, Error> {
+            panic!("NodeInfo does not resolve accounts")
+        }
+        async fn json(
+            &self,
+            origin: &str,
+            path: &str,
+            body: Option<Value>,
+            bearer: Option<&str>,
+        ) -> Result<Value, Error> {
+            assert_eq!(origin, "https://social.example.org");
+            assert!(body.is_none() && bearer.is_none());
+            self.requests.lock().unwrap().push(path.to_owned());
+            match path {
+                nodeinfo::DISCOVERY_PATH => Ok(self.discovery.clone()),
+                "/new" => Ok(self.document.clone()),
+                _ => panic!("Unexpected NodeInfo path: {path}"),
+            }
+        }
+        async fn token(
+            &self,
+            _: &str,
+            _: &str,
+            _: Credentials,
+            _: &str,
+            _: String,
+        ) -> Result<String, Error> {
+            panic!("NodeInfo does not exchange tokens")
+        }
+    }
+
+    #[tokio::test]
+    async fn login_nodeinfo_prefers_latest_and_keeps_minimum_software_version() {
+        let origin = "https://social.example.org";
+        for (version, permitted) in [
+            ("0.19.0", true),
+            ("v0.20.0", true),
+            ("0.18.9", false),
+            ("0.20.0-rc1", false),
+        ] {
+            let network = NodeInfoNetwork::new("https://social.example.org/new", version);
+            let result = check_compatible_server(&network, origin, "gotosocial").await;
+            assert_eq!(
+                result,
+                if permitted {
+                    Ok(())
+                } else {
+                    Err(Error::UnsupportedServer)
+                }
+            );
+            assert_eq!(
+                *network.requests.lock().unwrap(),
+                [nodeinfo::DISCOVERY_PATH, "/new"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_nodeinfo_rejects_preferred_unsafe_or_cross_origin_link_before_request() {
+        let origin = "https://social.example.org";
+        for preferred in [
+            "https://other.example.org/new",
+            "https://social.example.org/new?query=1",
+            "http://social.example.org/new",
+            "https://127.0.0.1/new",
+        ] {
+            let network = NodeInfoNetwork::new(preferred, "0.19.0");
+            assert_eq!(
+                check_compatible_server(&network, origin, "gotosocial").await,
+                Err(Error::UnsupportedServer)
+            );
+            assert_eq!(
+                *network.requests.lock().unwrap(),
+                [nodeinfo::DISCOVERY_PATH]
+            );
+        }
+    }
+
     #[test]
     fn server_input_accepts_only_https_origin_not_a_user_or_arbitrary_path() {
         assert_eq!(

@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace]
-members = ["crates/fedkr-federation"]
+members = ["crates/ap-core", "crates/fedkr-federation"]
 resolver = "2"
 
 # Re-export maintained implementations for indirect users of the older APIs.
@@ -25,7 +25,6 @@ lru = { path = "crates/lru-compat" }
 dioxus = { version = "=0.7.10", features = ["router", "fullstack"] }
 dioxus-icons = { version = "0.1.0", default-features = false }
 dioxus-free-icons = { version = "=0.10.0", default-features = false, features = ["hero-icons-solid", "ionicons", "bootstrap"] }
-dioxus-primitives = { git = "https://github.com/DioxusLabs/components", rev = "bf007c15d0cf4d04d3181cc46cf12325aa773955", version = "0.0.1", default-features = false }
 lucide-dioxus = { version = "3.26.0", features = ["arrows", "charts", "communication", "connectivity", "development", "layout", "navigation", "social", "notifications", "multimedia"] }
 unicode-segmentation = "=1.13.3"
 serde = { version = "1", features = ["derive"] }
@@ -49,7 +48,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rsa = { version = "=0.10.0", features = ["pkcs1v15"], optional = true }
 rand10 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng", "std_rng"], optional = true }
 base64 = { version = "0.22", optional = true }
-html5ever = { version = "0.35", optional = true }
 hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"], optional = true }
 opendal = { version = "=0.59.1", default-features = false, features = ["services-fs", "services-s3", "executors-tokio", "blocking"], optional = true }
 opendal-http-transport-reqwest = { version = "=0.59.1", default-features = false, features = ["rustls-no-provider"], optional = true }
@@ -81,4 +79,4 @@ desktop = ["dioxus/desktop", "dep:url", "dep:base64", "dep:sha2"]
 # The feature that are only required for the mobile = ["dioxus/mobile"] build target should be optional and only enabled in the mobile = ["dioxus/mobile"] feature
 mobile = ["dioxus/mobile", "dep:url", "dep:base64", "dep:sha2"]
 # The feature that are only required for the server = ["dioxus/server"] build target should be optional and only enabled in the server = ["dioxus/server"] feature
-server = ["dioxus/server", "dep:diesel", "dep:diesel-async", "dep:diesel_migrations", "dep:dioxus-cli-config", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:argon2", "dep:rand", "dep:rand10", "dep:sha2", "dep:uuid", "dep:chrono", "dep:tokio", "dep:url", "dep:reqwest", "dep:rsa", "dep:base64", "dep:html5ever", "dep:hickory-resolver", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:image", "dep:subtle", "dep:cookie", "dep:percent-encoding", "dep:quick-xml", "dep:sanitize_html", "dep:comrak", "dep:html2text", "dep:fedkr-federation", "dep:oauth2", "dep:chacha20poly1305", "dep:semver"]
+server = ["dioxus/server", "dep:diesel", "dep:diesel-async", "dep:diesel_migrations", "dep:dioxus-cli-config", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:argon2", "dep:rand", "dep:rand10", "dep:sha2", "dep:uuid", "dep:chrono", "dep:tokio", "dep:url", "dep:reqwest", "dep:rsa", "dep:base64", "dep:hickory-resolver", "dep:opendal", "dep:opendal-http-transport-reqwest", "dep:image", "dep:subtle", "dep:cookie", "dep:percent-encoding", "dep:quick-xml", "dep:sanitize_html", "dep:comrak", "dep:html2text", "dep:fedkr-federation", "dep:oauth2", "dep:chacha20poly1305", "dep:semver"]

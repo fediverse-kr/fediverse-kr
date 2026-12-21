@@ -2,6 +2,7 @@ use super::{http_signature::RequestSigner, FederationError};
 use chrono::Utc;
 use serde_json::Value;
 use std::{
+    fmt,
     future::Future,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     pin::Pin,
@@ -11,9 +12,44 @@ use std::{
 use url::{Host, Url};
 
 pub type JsonFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, FederationError>> + Send + 'a>>;
+pub type DocumentFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<RawDocument, FederationError>> + Send + 'a>>;
+
+/// One response representation, before JSON or JSON-LD interpretation.
+/// The request URL is authoritative here because redirects are forbidden.
+pub struct RawDocument {
+    pub url: Url,
+    pub media_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+impl fmt::Debug for RawDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A raw response may contain a verification code or private data.
+        f.debug_struct("RawDocument")
+            .field("byte_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Injected transport enables complete proof-flow tests without the network.
 pub trait FederationTransport: Send + Sync {
+    /// Ordinary JSON APIs only (WebFinger and native discovery).
     fn get_json<'a>(&'a self, url: &'a Url, signed: bool) -> JsonFuture<'a>;
+    /// Fetch an ActivityPub representation without interpreting its bytes.
+    /// Respect both the AP per-document cap and the caller's (possibly smaller)
+    /// remaining fetch budget, and retain the same security boundaries as JSON
+    /// requests. Status errors must not read a response body.
+    ///
+    /// Fail closed for transports that implement only ordinary JSON: converting
+    /// a Value back to bytes would erase duplicate keys and the original MIME.
+    fn get_ap_document<'a>(
+        &'a self,
+        _url: &'a Url,
+        _signed: bool,
+        _max_bytes: usize,
+    ) -> DocumentFuture<'a> {
+        Box::pin(async { Err(FederationError::Network) })
+    }
     /// Read-only JSON POST used by compatibility APIs such as Misskey
     /// `/api/users/show`. Implementations must retain the same URL, timeout,
     /// redirect, DNS and response-body boundaries as `get_json`.
@@ -22,12 +58,51 @@ pub trait FederationTransport: Send + Sync {
     }
 }
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_AP_BODY_BYTES: usize = ap_core::MAX_DOCUMENT_BYTES;
+#[cfg(test)]
+pub(crate) fn fixture_ap_document(
+    url: &Url,
+    value: &Value,
+    max_bytes: usize,
+) -> Result<RawDocument, FederationError> {
+    let bytes = serde_json::to_vec(value).unwrap();
+    if bytes.len() > max_bytes.min(MAX_AP_BODY_BYTES) {
+        return Err(FederationError::BodyTooLarge);
+    }
+    Ok(RawDocument {
+        url: url.clone(),
+        media_type: Some("application/activity+json".into()),
+        bytes,
+    })
+}
+
+pub const AP_ACCEPT: &str =
+    "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
 pub const REQUEST_TIMEOUT_SECONDS: u64 = 10;
 const MAX_DNS_LOOKUPS: usize = 8;
 static DNS_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 pub struct HttpTransport {
     signer: Arc<dyn RequestSigner>,
+}
+#[derive(Clone, Copy)]
+enum Representation {
+    Json,
+    ActivityPub { max_bytes: usize },
+}
+impl Representation {
+    fn accept(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::ActivityPub { .. } => AP_ACCEPT,
+        }
+    }
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Json => MAX_BODY_BYTES,
+            Self::ActivityPub { max_bytes } => max_bytes.min(MAX_AP_BODY_BYTES),
+        }
+    }
 }
 impl HttpTransport {
     pub fn new(signer: Arc<dyn RequestSigner>) -> Self {
@@ -39,19 +114,13 @@ impl HttpTransport {
         method: reqwest::Method,
         signed: bool,
         body: Option<&Value>,
-    ) -> Result<Value, FederationError> {
+        representation: Representation,
+    ) -> Result<RawDocument, FederationError> {
         let url = safe_url(input.as_str())?;
         let mut request = pinned_request(method, &url)
             .await?
             .header("user-agent", "fediverse.kr/2 account-verification")
-            .header(
-                "accept",
-                if body.is_some() || !signed {
-                    "application/json"
-                } else {
-                    "application/activity+json, application/ld+json"
-                },
-            );
+            .header("accept", representation.accept());
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -67,21 +136,66 @@ impl HttpTransport {
         if response.status().as_u16() != 200 {
             return Err(FederationError::HttpStatus(response.status().as_u16()));
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_BODY_BYTES as u64)
-        {
-            return Err(FederationError::BodyTooLarge);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                return Err(FederationError::BodyTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| FederationError::InvalidJson)
+        let media_type = response_media_type(response.headers());
+        let bytes = read_bounded_body(&mut response, representation.max_bytes()).await?;
+        Ok(RawDocument {
+            url,
+            media_type,
+            bytes,
+        })
     }
+    async fn fetch_json(
+        &self,
+        url: &Url,
+        method: reqwest::Method,
+        signed: bool,
+        body: Option<&Value>,
+    ) -> Result<Value, FederationError> {
+        let document = self
+            .fetch(url, method, signed, body, Representation::Json)
+            .await?;
+        serde_json::from_slice(&document.bytes).map_err(|_| FederationError::InvalidJson)
+    }
+}
+
+fn response_media_type(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    // Never choose one of multiple, ambiguous Content-Type headers. Missing,
+    // malformed, or ambiguous MIME will be rejected at the AP decode boundary.
+    let all = headers.get_all(reqwest::header::CONTENT_TYPE);
+    let mut values = all.iter();
+    let mime = values.next()?.to_str().ok()?;
+    values.next().is_none().then(|| mime.to_owned())
+}
+
+async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FederationError> {
+    check_content_length(response.content_length(), max_bytes)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+        append_chunk(&mut bytes, &chunk, max_bytes)?;
+    }
+    Ok(bytes)
+}
+
+fn check_content_length(length: Option<u64>, max_bytes: usize) -> Result<(), FederationError> {
+    if length.is_some_and(|length| length > max_bytes as u64) {
+        return Err(FederationError::BodyTooLarge);
+    }
+    Ok(())
+}
+
+fn append_chunk(
+    bytes: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> Result<(), FederationError> {
+    if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+        return Err(FederationError::BodyTooLarge);
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Prepare a request to exactly one validated HTTPS URL with vetted DNS pinned.
@@ -181,7 +295,31 @@ impl FederationTransport for HttpTransport {
             // Includes DNS, connection and bounded body/parsing.
             tokio::time::timeout(
                 Duration::from_secs(REQUEST_TIMEOUT_SECONDS),
-                self.fetch(url, reqwest::Method::GET, signed, None),
+                self.fetch_json(url, reqwest::Method::GET, signed, None),
+            )
+            .await
+            .map_err(|_| FederationError::Timeout)?
+        })
+    }
+    fn get_ap_document<'a>(
+        &'a self,
+        url: &'a Url,
+        signed: bool,
+        max_bytes: usize,
+    ) -> DocumentFuture<'a> {
+        Box::pin(async move {
+            if max_bytes == 0 {
+                return Err(FederationError::BodyTooLarge);
+            }
+            tokio::time::timeout(
+                Duration::from_secs(REQUEST_TIMEOUT_SECONDS),
+                self.fetch(
+                    url,
+                    reqwest::Method::GET,
+                    signed,
+                    None,
+                    Representation::ActivityPub { max_bytes },
+                ),
             )
             .await
             .map_err(|_| FederationError::Timeout)?
@@ -191,7 +329,7 @@ impl FederationTransport for HttpTransport {
         Box::pin(async move {
             tokio::time::timeout(
                 Duration::from_secs(REQUEST_TIMEOUT_SECONDS),
-                self.fetch(url, reqwest::Method::POST, false, Some(body)),
+                self.fetch_json(url, reqwest::Method::POST, false, Some(body)),
             )
             .await
             .map_err(|_| FederationError::Timeout)?
@@ -289,6 +427,66 @@ fn is_public_address(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_representation_has_distinct_mime_and_byte_limit() {
+        let ap = Representation::ActivityPub {
+            max_bytes: usize::MAX,
+        };
+        let request = PinnedRequest(reqwest::Client::new().get("https://remote.example.org/actor"))
+            .header("accept", ap.accept())
+            .0
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()[reqwest::header::ACCEPT],
+            "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""
+        );
+        assert_eq!(Representation::Json.accept(), "application/json");
+        assert_eq!(Representation::Json.max_bytes(), 256 * 1024);
+        assert_eq!(ap.max_bytes(), 8 * 1024 * 1024);
+        assert_eq!(
+            Representation::ActivityPub { max_bytes: 123 }.max_bytes(),
+            123
+        );
+    }
+
+    #[test]
+    fn streamed_chunks_cannot_exceed_the_remaining_limit() {
+        assert_eq!(check_content_length(None, 5), Ok(()));
+        assert_eq!(check_content_length(Some(5), 5), Ok(()));
+        assert_eq!(
+            check_content_length(Some(6), 5),
+            Err(FederationError::BodyTooLarge)
+        );
+        let mut buffer = Vec::new();
+        append_chunk(&mut buffer, b"ab", 5).unwrap();
+        append_chunk(&mut buffer, b"cde", 5).unwrap();
+        assert_eq!(buffer.as_slice(), b"abcde");
+        assert_eq!(
+            append_chunk(&mut buffer, b"f", 5),
+            Err(FederationError::BodyTooLarge)
+        );
+        assert_eq!(buffer.as_slice(), b"abcde");
+        let mut buffer = Vec::new();
+        assert_eq!(
+            append_chunk(&mut buffer, b"abc", 2),
+            Err(FederationError::BodyTooLarge)
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn response_mime_keeps_profile_and_disallows_ambiguity() {
+        use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+        let mut headers = HeaderMap::new();
+        assert!(response_media_type(&headers).is_none());
+        let profile = "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(profile));
+        assert_eq!(response_media_type(&headers).as_deref(), Some(profile));
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(response_media_type(&headers).is_none());
+    }
 
     #[tokio::test]
     async fn pinned_request_rejects_unsafe_targets_before_dns() {
@@ -420,6 +618,12 @@ mod tests {
         ] {
             assert!(matches!(
                 transport.get_json(&Url::parse(value).unwrap(), true).await,
+                Err(FederationError::UnsafeUrl)
+            ));
+            assert!(matches!(
+                transport
+                    .get_ap_document(&Url::parse(value).unwrap(), true, MAX_AP_BODY_BYTES)
+                    .await,
                 Err(FederationError::UnsafeUrl)
             ));
         }

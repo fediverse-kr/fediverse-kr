@@ -84,7 +84,7 @@ def quick():
         require_tests=True)
     run([
         "cargo", "test", "--locked", "--target", native,
-        "--package", "fedkr-federation", "--all-targets",
+        "--package", "ap-core", "--package", "fedkr-federation", "--all-targets",
     ], require_tests=True)
     run([
         "cargo", "test", "--locked", "--target", native,

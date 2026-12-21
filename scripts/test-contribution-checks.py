@@ -107,7 +107,7 @@ class ContributionChecksTest(unittest.TestCase):
         )
         self.assertIn(
             ["test", "--locked", "--target", "x86_64-unknown-linux-gnu",
-             "--package", "fedkr-federation", "--all-targets"],
+             "--package", "ap-core", "--package", "fedkr-federation", "--all-targets"],
             commands,
         )
         self.assertIn(
@@ -140,7 +140,7 @@ class ContributionChecksTest(unittest.TestCase):
         )
         self.assertIn(
             ["test", "--locked", "--target", "aarch64-unknown-linux-gnu",
-             "--package", "fedkr-federation", "--all-targets"],
+             "--package", "ap-core", "--package", "fedkr-federation", "--all-targets"],
             self.commands(),
         )
         self.assertIn(

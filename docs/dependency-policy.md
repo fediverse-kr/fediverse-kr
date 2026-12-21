@@ -40,7 +40,7 @@ python3 scripts/check-contribution.py database
 
 - [deny.toml](../deny.toml)은 취약점, 관리 중단, 안전성 문제와 철회된 패키지를 검사합니다. 권고 DB는 최대 14일 전까지 허용합니다.
 - 라이선스는 명시한 목록만 허용합니다. 이 목록은 앱 라이선스와 별개입니다. 중복 버전은 경고하고 와일드카드 버전, OpenSSL과 native-tls 도입은 거부합니다.
-- crates.io 외에는 [Dioxus 구성 요소](https://github.com/DioxusLabs/components)의 고정 리비전 `bf007c15d0cf4d04d3181cc46cf12325aa773955`을 사용합니다.
+- 외부 패키지는 crates.io에서만 받습니다. 더 이상 쓰지 않는 Dioxus 예제 컴포넌트용 Git 의존성과 허용 예외는 제거했습니다.
 
 ## 서명·시간·캐시 의존성
 

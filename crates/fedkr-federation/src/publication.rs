@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, fmt};
 use url::Url;
 
-pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+pub use ap_core::PUBLIC;
 pub const MAX_NOTE_TEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,7 +88,7 @@ impl PreparedActivity {
         let published = published_utc.to_rfc3339_opts(SecondsFormat::AutoSi, true);
         let escaped = escape_html_text(text);
         let document = json!({
-            "@context": "https://www.w3.org/ns/activitystreams",
+            "@context": ap_core::AS_CONTEXT,
             "id": activity_id,
             "type": "Create",
             "actor": actor_id,
@@ -96,6 +96,8 @@ impl PreparedActivity {
             "cc": [followers_url],
             "published": published,
             "object": {
+                // The Note is also a complete representation when served by its own ID.
+                "@context": ap_core::AS_CONTEXT,
                 "id": object_id,
                 "type": "Note",
                 "attributedTo": actor_id,
@@ -204,6 +206,32 @@ mod tests {
         assert_eq!(
             first.json()["object"]["published"],
             first.json()["published"]
+        );
+    }
+
+    #[test]
+    fn offline_reader_preserves_the_published_objects_and_audiences() {
+        let message = prepared("hello");
+        let doc =
+            ap_core::Document::decode(message.as_bytes(), "application/activity+json").unwrap();
+        let create = doc.root();
+        let note = create.object().unwrap();
+        assert_eq!(create.id(), Some(ACTIVITY));
+        assert_eq!(create.types().collect::<Vec<_>>(), ["Create"]);
+        assert_eq!(note.id(), Some(OBJECT));
+        assert_eq!(note.types().collect::<Vec<_>>(), ["Note"]);
+        assert_eq!(note.property("attributedTo"), create.property("actor"));
+        assert!(create.is_public() && note.is_public());
+        assert_eq!(doc.original(), message.json());
+
+        // No surrounding Create or implicit application/activity+json defaults.
+        let body = serde_json::to_vec(&message.json()["object"]).unwrap();
+        let standalone = ap_core::Document::decode(&body, "application/ld+json").unwrap();
+        assert_eq!(standalone.root().id(), note.id());
+        assert!(standalone.root().is_public());
+        assert_eq!(
+            standalone.root().property("attributedTo"),
+            note.property("attributedTo")
         );
     }
 

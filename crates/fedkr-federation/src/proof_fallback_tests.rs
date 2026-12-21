@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
 use std::sync::Mutex;
-use transport::JsonFuture;
+use transport::{fixture_ap_document, DocumentFuture, JsonFuture};
 use url::Url;
 
 const ACTOR: &str = "https://social.example.com/users/alice";
@@ -55,6 +55,16 @@ impl Fixture {
     }
 }
 impl FederationTransport for Fixture {
+    fn get_ap_document<'a>(
+        &'a self,
+        url: &'a Url,
+        signed: bool,
+        max_bytes: usize,
+    ) -> DocumentFuture<'a> {
+        Box::pin(
+            async move { fixture_ap_document(url, &self.get_json(url, signed).await?, max_bytes) },
+        )
+    }
     fn get_json<'a>(&'a self, url: &'a Url, signed: bool) -> JsonFuture<'a> {
         Box::pin(async move {
             self.calls.lock().unwrap().push((
@@ -156,8 +166,35 @@ async fn empty_outbox_falls_back_to_native_candidates_then_canonical_ap_note() {
     assert_eq!(calls[4].2, json!({"username":"alice"}));
     assert_eq!(calls[5].2["withCats"], false);
     assert_eq!(calls[5].2["userId"], "local1");
-    assert!(calls[5].2["limit"].as_u64().unwrap() <= 30);
+    assert_eq!(calls[5].2["limit"].as_u64(), Some(10));
     assert_eq!(calls[6].2["signed"], true);
+}
+
+#[tokio::test]
+async fn only_an_explicit_empty_count_can_replace_an_omitted_list() {
+    for (page, empty) in [
+        (json!({"type":"OrderedCollectionPage","totalItems":0}), true),
+        (json!({"type":"OrderedCollectionPage"}), false),
+        (
+            json!({"type":"OrderedCollectionPage","totalItems":1}),
+            false,
+        ),
+        (
+            json!({"type":"OrderedCollectionPage","totalItems":0, "items":null}),
+            false,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.outbox = Ok(page);
+        let client = FederationClient::new(fixture);
+        let result = verify(&client).await;
+        if empty {
+            assert_eq!(result.unwrap().post_id(), NOTE);
+        } else {
+            assert_eq!(result.err(), Some(FederationError::InvalidOutbox));
+            assert_eq!(client.transport.calls.lock().unwrap().len(), 4);
+        }
+    }
 }
 
 #[tokio::test]
@@ -167,6 +204,70 @@ async fn native_fallback_accepts_compacted_as_public_canonical_note() {
     fixture.canonical.as_mut().unwrap()["cc"] = json!(format!("{ACTOR}/followers"));
     let client = FederationClient::new(fixture);
     assert_eq!(verify(&client).await.unwrap().post_id(), NOTE);
+}
+
+#[tokio::test]
+async fn native_candidate_uses_the_same_context_before_checking_its_id() {
+    let mut fixture = Fixture::new();
+    fixture.canonical = Ok(json!({
+        "@context":{"stream":ap_core::AS, "permalink":"@id", "body":"stream:content"},
+        "permalink":NOTE, "type":"stream:Note", "attributedTo":ACTOR,
+        "cc":"stream:Public", "published":"2026-09-12T12:00:30Z", "body":CODE
+    }));
+    let client = FederationClient::new(fixture);
+    assert_eq!(verify(&client).await.unwrap().post_id(), NOTE);
+}
+
+#[tokio::test]
+async fn opaque_extensions_do_not_hide_standard_notes_or_supply_missing_recipients() {
+    let mut fixture = Fixture::new();
+    let mut note = fixture.canonical.clone().unwrap();
+    note["@context"] = json!([
+        ap_core::AS_CONTEXT,
+        "https://social.example.com/schemas/private.jsonld"
+    ]);
+    note["custom"] = json!({"to":"Public","author":"opaque"});
+    fixture.outbox = Ok(json!({
+        "@context":[ap_core::AS_CONTEXT,"https://ext.example.org/vendor"],
+        "type":"OrderedCollectionPage","orderedItems":[note.clone()]
+    }));
+    let client = FederationClient::new(fixture);
+    assert_eq!(verify(&client).await.unwrap().post_id(), NOTE);
+    assert_eq!(client.transport.calls.lock().unwrap().len(), 4);
+    let mut private = Fixture::new();
+    note["to"] = json!("vendor:Public");
+    private.canonical = Ok(note);
+    let client = FederationClient::new(private);
+    assert_eq!(
+        verify(&client).await.err(),
+        Some(FederationError::ProofNotFound)
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_outboxes_do_not_start_native_discovery() {
+    for (extra, error) in [
+        (
+            json!({"@context":{"as":"https://ext.example.org/ns#"}}),
+            FederationError::UnsupportedContext,
+        ),
+        (
+            json!({"@type":"CollectionPage"}),
+            FederationError::InvalidActivityDocument,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture
+            .outbox
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let client = FederationClient::new(fixture);
+        assert_eq!(verify(&client).await.err(), Some(error));
+        assert_eq!(client.transport.calls.lock().unwrap().len(), 4);
+    }
 }
 
 #[tokio::test]
@@ -221,6 +322,7 @@ async fn ap_failures_never_trigger_native_discovery() {
         FederationError::HttpStatus(403),
         FederationError::HttpStatus(429),
         FederationError::InvalidOutbox,
+        FederationError::PageCycle,
         FederationError::ScanLimitReached,
     ] {
         let mut fixture = Fixture::new();
@@ -343,6 +445,75 @@ async fn native_scan_and_canonical_requests_are_bounded() {
     let calls = client.transport.calls.lock().unwrap();
     assert_eq!(calls.iter().filter(|c| c.1.contains("/notes/")).count(), 3);
     assert_eq!(calls.iter().filter(|c| c.0 == "POST").count(), 2);
+}
+
+#[tokio::test]
+async fn native_discovery_uses_the_same_item_window_for_request_and_response() {
+    for (configured, position, succeeds) in [
+        (None, 10, true),
+        (None, 11, false),
+        (Some(2), 2, true),
+        (Some(2), 3, false),
+    ] {
+        let mut fixture = Fixture::new();
+        let candidate = fixture.notes.as_ref().unwrap()[0].clone();
+        let mut notes = Vec::new();
+        for n in 1..position {
+            let mut other = candidate.clone();
+            other["id"] = json!(format!("ignored{n}"));
+            other["text"] = json!("no challenge");
+            notes.push(other);
+        }
+        // Model a server that returns more notes than requested.
+        notes.push(candidate);
+        fixture.notes = Ok(json!(notes));
+        let mut client = FederationClient::new(fixture);
+        if let Some(limit) = configured {
+            client = client.with_recent_item_limit(std::num::NonZeroU8::new(limit).unwrap());
+        }
+        let result = verify(&client).await;
+        if succeeds {
+            assert_eq!(result.unwrap().post_id(), NOTE);
+        } else {
+            assert_eq!(result.err(), Some(FederationError::ProofNotFound));
+        }
+        let calls = client.transport.calls.lock().unwrap();
+        let request = calls
+            .iter()
+            .find(|(_, url, _)| url.ends_with("/api/users/notes"))
+            .unwrap();
+        assert_eq!(
+            request.2["limit"].as_u64(),
+            Some(u64::from(configured.unwrap_or(10)))
+        );
+        assert_eq!(
+            calls.iter().filter(|(_, url, _)| url == NOTE).count(),
+            usize::from(succeeds)
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_item_window_with_no_continuation_is_a_completed_miss() {
+    let mut fixture = Fixture::new();
+    let mut old = fixture.canonical.clone().unwrap();
+    old["published"] = json!("2025-01-01T00:00:00Z");
+    fixture.outbox = Ok(json!({
+        "type":"OrderedCollectionPage",
+        "orderedItems":vec![old; 10]
+    }));
+    let client = FederationClient::new(fixture);
+    // Unlike a truncated search, a truly completed one may use verified
+    // native discovery even if it contains exactly the configured N items.
+    assert_eq!(verify(&client).await.unwrap().post_id(), NOTE);
+    let calls = client.transport.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(method, _, _)| method == "POST")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

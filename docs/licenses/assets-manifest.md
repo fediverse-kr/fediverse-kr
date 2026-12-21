@@ -57,20 +57,13 @@
 세 파일에는 prompt/C2PA metadata가 없고 전체 prompt 및 원본 생성 캐시는 복구되지 않았다.
 생성 출처가 저작권 성립이나 서비스 약관에 대한 법적 보증이라는 주장은 하지 않는다.
 
-## Dioxus 복사·수정 소스 및 scaffold 자산
+## Dioxus 예제 자산 및 과거 복사본
 
 출처는 [DioxusLabs/components](https://github.com/DioxusLabs/components/tree/bf007c15d0cf4d04d3181cc46cf12325aa773955)
 commit `bf007c15d0cf4d04d3181cc46cf12325aa773955`다. Cargo 의존성 고지와 별도로
-저장소에 복사된 소스에도 upstream 저작권 및 MIT OR Apache-2.0 조건이 적용된다.
-이 복사본에는 upstream MIT를 선택하며 [원문 고지](assets/dioxus-components.MIT.txt)를 보존한다.
+과거 복사한 `badge`, `button`, `card`, `sheet`, `tooltip` 예제와 스타일은 v0.1.1 이후 제거했다.
+저장소에 남은 자산과 과거 복사본의 [MIT 고지](assets/dioxus-components.MIT.txt)는 보존한다.
 
-- upstream `preview/src/components/` → 로컬 `src/components/`의
-  `badge`, `button`, `card`, `sheet`, `tooltip` 범위다.
-- `badge`, `button`, `card`, `tooltip`의 `component.rs`, 다섯 컴포넌트의
-  `style.css`, `sheet/mod.rs`는 해당 upstream 파일과 동일하다.
-- `badge/mod.rs`, `button/mod.rs`, `card/mod.rs`, `tooltip/mod.rs`,
-  `sheet/component.rs`, 상위 `src/components/mod.rs`는 프로젝트에 맞게 수정되었다.
-  수정 사실을 명시하며 upstream 전체와 동일하다고 주장하지 않는다.
 - `assets/header.svg`는 upstream `test-harness/assets/header.svg`와 동일하다.
   SHA-256: `0884ed70b333d1ef4400c3ad2e8e3c3626ff44698e99345311e3d9625920ef5c`.
 - 이력의 `assets/favicon.ico` 역시 같은 upstream test-harness 자산이다.

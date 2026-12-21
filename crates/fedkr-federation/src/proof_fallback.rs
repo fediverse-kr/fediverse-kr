@@ -1,6 +1,7 @@
 //! Compatibility discovery only; ActivityPub remains the authority for proof.
 use super::{
     activitypub,
+    fetch_budget::FetchBudget,
     transport::{safe_url, FederationTransport},
     webfinger::AccountHandle,
     FederationError, ResolvedActor,
@@ -64,11 +65,11 @@ pub(super) fn shared_state() -> Arc<DiscoveryState> {
         .clone()
 }
 
-const MAX_NATIVE_NOTES: usize = 20;
-const MAX_AP_CANDIDATES: usize = 3;
+pub(super) const MAX_AP_CANDIDATES: usize = 3;
 
 pub(super) async fn find<T: FederationTransport>(
     transport: &T,
+    budget: &mut FetchBudget,
     actor: &ResolvedActor,
     code: &str,
     issued_at: DateTime<Utc>,
@@ -92,7 +93,7 @@ pub(super) async fn find<T: FederationTransport>(
         .map_err(|_| FederationError::HttpStatus(429))?;
     let result = tokio::time::timeout(
         Duration::from_secs(12),
-        discover(transport, actor, code, issued_at, now),
+        discover(transport, budget, actor, code, issued_at, now),
     )
     .await
     .map_err(|_| FederationError::Timeout)?;
@@ -111,6 +112,7 @@ pub(super) async fn find<T: FederationTransport>(
 }
 async fn discover<T: FederationTransport>(
     transport: &T,
+    budget: &mut FetchBudget,
     actor: &ResolvedActor,
     code: &str,
     issued_at: DateTime<Utc>,
@@ -139,18 +141,19 @@ async fn discover<T: FederationTransport>(
         .as_str()
         .filter(|id| valid_id(id))
         .ok_or(FederationError::InvalidActor)?;
+    let recent_item_limit = budget.recent_item_limit();
     let value = transport
         .post_json(
             &safe_url(&format!("{origin}/api/users/notes"))?,
             &json!({
-                "userId":user_id,"limit":MAX_NATIVE_NOTES,"withReplies":true,"withRenotes":false,
+                "userId":user_id,"limit":recent_item_limit,"withReplies":true,"withRenotes":false,
                 "withChannelNotes":false,"withCats":false,"allowPartial":false,
             }),
         )
         .await?;
     let notes = value.as_array().ok_or(FederationError::InvalidJson)?;
     let mut seen = HashSet::new();
-    for note in notes.iter().take(MAX_NATIVE_NOTES) {
+    for note in notes.iter().take(recent_item_limit) {
         if note["userId"].as_str() != Some(user_id)
             || note["visibility"].as_str() != Some("public")
             || note["localOnly"].as_bool() != Some(false)
@@ -173,17 +176,21 @@ async fn discover<T: FederationTransport>(
         // Ignore remote-supplied uri/url strings. This Misskey-compatible
         // endpoint uses a bounded opaque note ID under the verified origin.
         let url = safe_url(&format!("{origin}/notes/{id}"))?;
-        let canonical = match transport.get_json(&url, true).await {
+        let canonical = match activitypub::read_document(transport, budget, &url).await {
             Ok(note) => note,
             // A deleted/malformed individual note does not imply that this
             // origin lacks native APIs, and cannot hide the next candidate.
-            Err(FederationError::HttpStatus(404 | 410) | FederationError::InvalidJson) => continue,
+            Err(
+                FederationError::HttpStatus(404 | 410) | FederationError::InvalidActivityDocument,
+            ) => continue,
             Err(error) => return Err(error),
         };
         if canonical["id"].as_str() != Some(url.as_str()) {
             continue;
         }
-        if let Some(id) = activitypub::matching_note(&canonical, actor, code, issued_at, now) {
+        if let Some(id) =
+            activitypub::matching_note(&canonical, actor, code, issued_at, now).await?
+        {
             return Ok(id);
         }
     }

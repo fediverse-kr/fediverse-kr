@@ -2,6 +2,42 @@
   "version": 1,
   "entries": [
     {
+      "name": "oxjsonld",
+      "version": "0.2.8",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "docs/licenses/upstream/oxigraph-LICENSE-MIT.txt",
+          "sha256": "1f4f6736adc52ebfda18bb84947e0ef492bd86a408c0e83872efb75ed5e02838",
+          "source": "https://raw.githubusercontent.com/oxigraph/oxigraph/7b54ff749c51baa729f7a733a2f02917823ff4a9/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "oxrdf",
+      "version": "0.3.6",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "docs/licenses/upstream/oxigraph-LICENSE-MIT.txt",
+          "sha256": "1f4f6736adc52ebfda18bb84947e0ef492bd86a408c0e83872efb75ed5e02838",
+          "source": "https://raw.githubusercontent.com/oxigraph/oxigraph/7b54ff749c51baa729f7a733a2f02917823ff4a9/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "ryu-js",
+      "version": "1.0.4",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "path": "docs/licenses/upstream/ryu-1.0.23-LICENSE-APACHE.txt",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "source": "https://raw.githubusercontent.com/boa-dev/ryu-js/247e2308cc2ab7bba195566fcdd8a77cd9237b05/LICENSE-APACHE"
+        }
+      ]
+    },
+    {
       "name": "asyncband",
       "version": "0.7.4",
       "license": "Apache-2.0",
@@ -124,18 +160,6 @@
           "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
           "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/e1b626bb61d71a1b4778d5c41cb4705d4535ce6a/LICENSE-MIT"
-        }
-      ]
-    },
-    {
-      "name": "dioxus-attributes",
-      "version": "0.1.0",
-      "license": "MIT",
-      "files": [
-        {
-          "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
-          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "source": "https://raw.githubusercontent.com/DioxusLabs/components/bf007c15d0cf4d04d3181cc46cf12325aa773955/LICENSE-MIT"
         }
       ]
     },
@@ -380,18 +404,6 @@
       ]
     },
     {
-      "name": "dioxus-primitives",
-      "version": "0.0.1",
-      "license": "MIT",
-      "files": [
-        {
-          "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
-          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "source": "https://raw.githubusercontent.com/DioxusLabs/components/bf007c15d0cf4d04d3181cc46cf12325aa773955/LICENSE-MIT"
-        }
-      ]
-    },
-    {
       "name": "dioxus-router-macro",
       "version": "0.7.10",
       "license": "MIT",
@@ -424,18 +436,6 @@
           "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
           "source": "https://raw.githubusercontent.com/DioxusLabs/dioxus/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT"
-        }
-      ]
-    },
-    {
-      "name": "dioxus-sdk-time",
-      "version": "0.7.0",
-      "license": "MIT",
-      "files": [
-        {
-          "path": "docs/licenses/upstream/dioxus-LICENSE-MIT.txt",
-          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "source": "https://raw.githubusercontent.com/DioxusLabs/sdk/694399608b0bc53e3f3e2c58e75669d97a63cc76/LICENSE-MIT"
         }
       ]
     },
@@ -725,18 +725,6 @@
           "path": "docs/licenses/upstream/opendal-0.59.1-NOTICE.txt",
           "sha256": "1b0d18c41da0353bcdc75564e11a26a2fbe86c4c7a426ce17e331b66f1066816",
           "source": "https://raw.githubusercontent.com/apache/opendal/dcdd66091828a6a2a6f0981a0a84024d11ff2413/NOTICE"
-        }
-      ]
-    },
-    {
-      "name": "palette_math",
-      "version": "0.7.7",
-      "license": "MIT",
-      "files": [
-        {
-          "path": "docs/licenses/upstream/palette-math-LICENSE_MIT.txt",
-          "sha256": "be1313a4b07ab509c80083966cdd209a7d81d75cd57fcea24441fc9041ccf184",
-          "source": "https://raw.githubusercontent.com/Ogeon/palette/0a516fed5e94c9ef4b12469410c1981fa6ba7d06/palette_math/LICENSE_MIT"
         }
       ]
     },

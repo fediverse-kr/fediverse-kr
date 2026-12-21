@@ -98,7 +98,7 @@ impl Sender<'_> {
         if account["acct"] != who || account["bot"] != true {
             return Err(Permanent);
         }
-        let mut body = json!({"visibility":"public","content_type":"text/plain","status":text,"sensitive":false});
+        let mut body = json!({"visibility":"unlisted","content_type":"text/plain","status":text,"sensitive":false});
         let mut target = None;
         if let Some((handle, actor)) = recipient {
             let parsed = super::federation::webfinger::AccountHandle::parse(handle)
@@ -314,6 +314,13 @@ mod tests {
                 expected.replace('\n', "")
             );
             assert_eq!(received["account"]["acct"], bot.identity().0);
+            assert_eq!(
+                received["visibility"],
+                match bot {
+                    Bot::News | Bot::Ping => "unlisted",
+                    Bot::Auth => "direct",
+                }
+            );
             assert_eq!(
                 client.get(url).send().await.unwrap().status().as_u16(),
                 if target.is_some() { 404 } else { 200 }

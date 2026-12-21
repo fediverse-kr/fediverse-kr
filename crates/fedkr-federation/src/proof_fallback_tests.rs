@@ -161,6 +161,15 @@ async fn empty_outbox_falls_back_to_native_candidates_then_canonical_ap_note() {
 }
 
 #[tokio::test]
+async fn native_fallback_accepts_compacted_as_public_canonical_note() {
+    let mut fixture = Fixture::new();
+    fixture.canonical.as_mut().unwrap()["to"] = json!("as:Public");
+    fixture.canonical.as_mut().unwrap()["cc"] = json!(format!("{ACTOR}/followers"));
+    let client = FederationClient::new(fixture);
+    assert_eq!(verify(&client).await.unwrap().post_id(), NOTE);
+}
+
+#[tokio::test]
 async fn deleted_native_candidate_does_not_hide_the_next_valid_ap_note() {
     let mut fixture = Fixture::new();
     let mut deleted = fixture.notes.as_ref().unwrap()[0].clone();

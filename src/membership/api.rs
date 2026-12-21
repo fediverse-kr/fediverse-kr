@@ -89,19 +89,7 @@ pub async fn begin_federated(handle: String) -> Result<Challenge, ServerFnError>
         return Err(error(400, "@이름@서버 주소를 확인해 주세요."));
     }
     let _permit = network_slot()?;
-    let nonce = if let Some(nonce) = cookie(&headers, browser_name(state.config.secure)) {
-        nonce
-    } else {
-        random_secret()?
-    };
-    // A fresh challenge must have its full lifetime even if this browser's
-    // existing binding cookie was about to expire. Keep the binding itself.
-    set_cookie(
-        browser_name(state.config.secure),
-        &nonce,
-        3600,
-        state.config.secure,
-    )?;
+    let nonce = begin_browser_binding(&headers, state.config.secure)?;
     crate::backend::auth::consume_attempt(&state.db, "challenge_begin", nonce.as_bytes(), 12)
         .await
         .map_err(auth_error)?;
@@ -138,8 +126,7 @@ pub async fn finish_federated(challenge_id: String, code: String) -> Result<Memb
     let _permit = network_slot()?;
     let id = uuid::Uuid::parse_str(&challenge_id)
         .map_err(|_| error(400, "인증 요청을 다시 시작해 주세요."))?;
-    let nonce = cookie(&headers, browser_name(state.config.secure))
-        .ok_or_else(|| error(400, "인증을 시작한 브라우저에서 다시 시도해 주세요."))?;
+    let nonce = required_browser_binding(&headers, state.config.secure)?;
     let session = session_details(state, &headers).await?;
     let pending = crate::backend::flow::get_pending(&state.db, id, &nonce, &code, session.as_ref())
         .await
@@ -541,6 +528,24 @@ pub(crate) mod server {
             .map_err(|_| unavailable())?;
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
+    pub fn begin_browser_binding(
+        headers: &HeaderMap,
+        secure: bool,
+    ) -> Result<String, ServerFnError> {
+        let nonce = cookie(headers, browser_name(secure))
+            .map(Ok)
+            .unwrap_or_else(random_secret)?;
+        // Refresh the cookie lifetime while preserving an existing binding.
+        set_cookie(browser_name(secure), &nonce, 3600, secure)?;
+        Ok(nonce)
+    }
+    pub fn required_browser_binding(
+        headers: &HeaderMap,
+        secure: bool,
+    ) -> Result<String, ServerFnError> {
+        cookie(headers, browser_name(secure))
+            .ok_or_else(|| error(400, "인증을 시작한 브라우저에서 다시 시도해 주세요."))
+    }
     pub fn set_cookie(
         name: &str,
         value: &str,
@@ -594,6 +599,17 @@ pub(crate) mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn required_browser_binding_rejects_missing_and_duplicate_cookies() {
+            let mut headers = HeaderMap::new();
+            assert!(required_browser_binding(&headers, false).is_err());
+            let secret = "a".repeat(64);
+            headers.insert("cookie", format!("fedkr_browser={secret}").parse().unwrap());
+            assert_eq!(required_browser_binding(&headers, false).unwrap(), secret);
+            assert!(required_browser_binding(&headers, true).is_err());
+            headers.append("cookie", format!("fedkr_browser={secret}").parse().unwrap());
+            assert!(required_browser_binding(&headers, false).is_err());
+        }
         #[test]
         fn writes_require_exact_origin_and_reject_cross_site_or_large_payloads() {
             let mut headers = HeaderMap::new();

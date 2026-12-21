@@ -14,15 +14,7 @@ pub async fn available() -> Result<bool, ServerFnError> {
 pub async fn begin(provider: String, server: String) -> Result<String, ServerFnError> {
     let state = write_state(&headers).await?;
     let _slot = network_slot()?;
-    let nonce = cookie(&headers, browser_name(state.config.secure))
-        .map(Ok)
-        .unwrap_or_else(random_secret)?;
-    set_cookie(
-        browser_name(state.config.secure),
-        &nonce,
-        3600,
-        state.config.secure,
-    )?;
+    let nonce = begin_browser_binding(&headers, state.config.secure)?;
     crate::backend::auth::consume_attempt(&state.db, "challenge_begin", nonce.as_bytes(), 12)
         .await
         .map_err(auth_error)?;
@@ -42,8 +34,7 @@ pub async fn finish(
 ) -> Result<super::Member, ServerFnError> {
     let state = write_state(&headers).await?;
     let _slot = network_slot()?;
-    let nonce = cookie(&headers, browser_name(state.config.secure))
-        .ok_or_else(|| error(400, "인증을 시작한 브라우저에서 다시 시도해 주세요."))?;
+    let nonce = required_browser_binding(&headers, state.config.secure)?;
     crate::backend::auth::consume_attempt(&state.db, "challenge_verify", nonce.as_bytes(), 30)
         .await
         .map_err(auth_error)?;

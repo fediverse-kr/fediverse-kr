@@ -31,15 +31,7 @@ pub async fn begin(handle: String) -> Result<DmChallenge, ServerFnError> {
         return Err(dm_error(crate::backend::dm_login::Error::Disabled));
     }
     let _permit = network_slot()?;
-    let nonce = cookie(&headers, browser_name(state.config.secure))
-        .map(Ok)
-        .unwrap_or_else(random_secret)?;
-    set_cookie(
-        browser_name(state.config.secure),
-        &nonce,
-        3600,
-        state.config.secure,
-    )?;
+    let nonce = begin_browser_binding(&headers, state.config.secure)?;
     crate::backend::auth::consume_attempt(&state.db, "challenge_begin", nonce.as_bytes(), 12)
         .await
         .map_err(auth_error)?;
@@ -74,8 +66,7 @@ pub async fn finish(challenge_id: String, code: String) -> Result<Member, Server
     let state = write_state(&headers).await?;
     let id = uuid::Uuid::parse_str(&challenge_id)
         .map_err(|_| dm_error(crate::backend::dm_login::Error::InvalidChallenge))?;
-    let nonce = cookie(&headers, browser_name(state.config.secure))
-        .ok_or_else(|| error(400, "인증을 시작한 브라우저에서 다시 시도해 주세요."))?;
+    let nonce = required_browser_binding(&headers, state.config.secure)?;
     crate::backend::auth::consume_attempt(&state.db, "challenge_verify", nonce.as_bytes(), 30)
         .await
         .map_err(auth_error)?;

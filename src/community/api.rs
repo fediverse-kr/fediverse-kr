@@ -1,4 +1,6 @@
-use super::{Access, Comment, Reason, ReplyPage, Thread, ThreadPage};
+#[cfg(feature = "server")]
+use super::Thread;
+use super::{Access, Comment, Reason, ReplyPage, ThreadPage};
 #[cfg(feature = "server")]
 use crate::{
     backend::{community as service, config},

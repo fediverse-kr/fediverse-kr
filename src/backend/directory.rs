@@ -2,6 +2,24 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstanceApi {
+    Mastodon,
+    Misskey,
+}
+impl InstanceApi {
+    // Not the member-editable software catalog: a fixed compatibility allowlist.
+    pub(crate) fn for_software(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "mastodon" | "hometown" | "glitch-soc" | "fedibird" | "kmyblue" | "pleroma"
+            | "akkoma" | "gotosocial" => Some(Self::Mastodon),
+            "misskey" | "firefish" | "iceshrimp" | "sharkey" | "cherrypick" | "foundkey"
+            | "calckey" | "catodon" | "meisskey" => Some(Self::Misskey),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrawlJob {
     pub id: Uuid,
@@ -9,6 +27,7 @@ pub struct CrawlJob {
     pub domain: String,
     pub lease_token: Uuid,
     pub needs_icon: bool,
+    pub needs_description: bool,
     pub was_alive: bool,
     pub lease_until: Option<DateTime<Utc>>,
 }
@@ -17,7 +36,10 @@ pub struct NodeInfo {
     pub software: Option<String>,
     pub version: Option<String>,
     pub name: Option<String>,
+    /// A missing (None) observation is not a deletion. An explicitly empty
+    /// string clears the observed value on a completed refresh.
     pub description: Option<String>,
+    pub description_checked: bool,
     pub registration_open: Option<bool>,
     pub users: Option<i64>,
     pub active_users: Option<i64>,

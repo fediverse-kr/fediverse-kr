@@ -114,10 +114,11 @@ pub async fn inspect<T: SiteTransport>(
         domain: domain.clone(),
         lease_token: Uuid::new_v4(),
         needs_icon: false,
+        needs_description: false,
         was_alive: false,
         lease_until: None,
     };
-    let observation = crawler::collect_scheduled(transport, &job, Duration::from_secs(30))
+    let mut observation = crawler::collect_scheduled(transport, &job, Duration::from_secs(30))
         .await
         .map_err(|error| match error {
             "nodeinfo_unavailable" => Error::NotFederated,
@@ -131,6 +132,11 @@ pub async fn inspect<T: SiteTransport>(
             .is_none()
     {
         return Err(Error::NotFederated);
+    }
+    // Registration already has a NodeInfo response. Only the first
+    // scheduled job may consult a secondary source if that field is missing.
+    if let Some(info) = &mut observation.nodeinfo {
+        info.description_checked = info.description.as_deref().is_some_and(|s| !s.is_empty());
     }
     // Network IO never holds a PG connection. Recheck revocation/ban/eligibility
     // and duplicates before disclosing a successful preview as well as on commit.

@@ -210,6 +210,7 @@ async fn site_delete_removes_only_target_runtime_rows_retains_reports_and_fences
         domain: f.domain.clone(),
         lease_token: lease,
         needs_icon: false,
+        needs_description: false,
         was_alive: false,
         lease_until: None,
     };

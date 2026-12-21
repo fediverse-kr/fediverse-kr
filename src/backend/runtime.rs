@@ -228,21 +228,10 @@ pub(crate) async fn check_site<T: SiteTransport>(
         return Ok(false);
     }
     let deadline = tokio::time::Instant::now() + budget;
-    let health = crawler::collect_scheduled(transport, job, budget).await;
-    // A scheduled image refresh is independent of NodeInfo support, never
-    // a fallback probe. Respect outages, backoff and the shared deadline.
-    let images = if job.needs_icon
-        && (health.as_ref().is_ok_and(|o| o.alive) || matches!(health, Err("nodeinfo_unavailable")))
-        && tokio::time::Instant::now() < deadline
-    {
-        Some(
-            tokio::time::timeout_at(deadline, crawler::collect_images(transport, &job.domain))
-                .await
-                .unwrap_or(Err("image_timeout")),
-        )
-    } else {
-        None
-    };
+    let mut health = crawler::collect_scheduled(transport, job, budget).await;
+    // Optional metadata and images share a single homepage and the remaining
+    // lease. Neither result can turn a healthy NodeInfo reply into an outage.
+    let images = crawler::refresh_details(transport, job, &mut health, deadline).await;
     db.finish_site_result(
         job,
         health.as_ref().map_err(|e| *e),

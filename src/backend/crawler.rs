@@ -2,6 +2,7 @@
 use super::{
     directory::{canonical_domain, CrawlJob, Icon, NodeInfo, Observation, SiteImages},
     federation::{
+        nodeinfo,
         transport::{pinned_request, safe_url},
         FederationError,
     },
@@ -9,7 +10,6 @@ use super::{
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
-    cell::RefCell,
     collections::HashSet,
     future::Future,
     pin::Pin,
@@ -17,6 +17,9 @@ use std::{
 };
 use url::Url;
 
+mod description_api;
+mod details;
+pub(crate) use details::refresh as refresh_details;
 pub mod peers;
 pub const PAGE_LIMIT: usize = 256 * 1024;
 pub const ICON_LIMIT: usize = 512 * 1024;
@@ -31,6 +34,14 @@ pub struct Reply {
 pub trait SiteTransport: Send + Sync {
     fn get<'a>(&'a self, url: &'a Url, max_bytes: usize) -> FetchFuture<'a>;
 
+    fn description_api<'a>(
+        &'a self,
+        _domain: &'a str,
+        _software: &'a str,
+    ) -> FetchFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn probe<'a>(&'a self, url: &'a Url) -> FetchFuture<'a, (Reply, DateTime<Utc>)> {
         Box::pin(async move {
             self.get(url, PAGE_LIMIT)
@@ -41,6 +52,14 @@ pub trait SiteTransport: Send + Sync {
 }
 pub struct PublicHttp;
 impl SiteTransport for PublicHttp {
+    fn description_api<'a>(
+        &'a self,
+        domain: &'a str,
+        software: &'a str,
+    ) -> FetchFuture<'a, Option<String>> {
+        Box::pin(description_api::fetch(domain, software))
+    }
+
     fn get<'a>(&'a self, input: &'a Url, cap: usize) -> FetchFuture<'a> {
         Box::pin(async move { fetch(input, cap, false).await.map(|(reply, _)| reply) })
     }
@@ -139,49 +158,23 @@ async fn read_body(response: &mut reqwest::Response, cap: usize) -> Result<Vec<u
     }
     Ok(bytes)
 }
-fn text(value: &Value, max: usize) -> Option<String> {
-    let value = value.as_str()?.trim();
-    (!value.is_empty() && value.len() <= max && !value.chars().any(|c| c == '\0'))
-        .then(|| value.to_owned())
-}
-pub(crate) fn parse_nodeinfo(v: &Value) -> Result<NodeInfo, &'static str> {
-    if !v.is_object()
-        || !matches!(
-            v.get("version").and_then(Value::as_str),
-            Some("2.0" | "2.1")
-        )
-    {
-        return Err("unsupported_nodeinfo");
-    }
-    let count = |path: &str| {
-        v.pointer(path)
-            .and_then(Value::as_u64)
-            .and_then(|v| i64::try_from(v).ok())
-    };
+fn parse_nodeinfo(v: &Value) -> Result<NodeInfo, &'static str> {
+    let document = nodeinfo::Document::parse(v).map_err(|_| "unsupported_nodeinfo")?;
+    let count = |value: Option<u64>| value.and_then(|v| i64::try_from(v).ok());
     Ok(NodeInfo {
-        software: text(&v["software"]["name"], 128),
-        version: text(&v["software"]["version"], 256),
-        name: text(&v["metadata"]["nodeName"], 1024),
-        description: text(&v["metadata"]["nodeDescription"], 8192),
-        registration_open: v["openRegistrations"].as_bool(),
-        users: count("/usage/users/total"),
-        active_users: count("/usage/users/activeMonth"),
-        posts: count("/usage/localPosts"),
+        name: document.metadata_text("nodeName", 1024),
+        // FEP-0151: the NodeInfo document is already bounded by PAGE_LIMIT.
+        description: v["metadata"]["nodeDescription"]
+            .as_str()
+            .and_then(details::description),
+        description_checked: false,
+        software: document.software.name,
+        version: document.software.version,
+        registration_open: document.open_registrations,
+        users: count(document.usage.users.total),
+        active_users: count(document.usage.users.active_month),
+        posts: count(document.usage.local_posts),
     })
-}
-fn nodeinfo_link(discovery: &Value) -> Result<Url, &'static str> {
-    let links = discovery["links"].as_array().ok_or("no_nodeinfo_link")?;
-    for version in ["2.1", "2.0"] {
-        let rel = format!("http://nodeinfo.diaspora.software/ns/schema/{version}");
-        if let Some(link) = links.iter().find(|l| l["rel"].as_str() == Some(&rel)) {
-            let url = safe_url(link["href"].as_str().ok_or("invalid_nodeinfo_link")?)
-                .map_err(|_| "unsafe_nodeinfo_link")?;
-            if url.path() != "/" {
-                return Ok(url);
-            }
-        }
-    }
-    Err("no_nodeinfo_link")
 }
 const MANIFEST_LIMIT: usize = 64 * 1024;
 const ICON_CANDIDATE_LIMIT: usize = 8;
@@ -204,6 +197,7 @@ struct IconCandidate {
 
 #[derive(Default)]
 struct IconLinks {
+    description: Option<String>,
     icons: Vec<IconCandidate>,
     site_images: Vec<IconCandidate>,
     manifests: Vec<Url>,
@@ -260,108 +254,104 @@ fn push_site_image_candidate(links: &mut IconLinks, url: Url, source_priority: u
 }
 
 fn icon_links(html: &[u8], base: &Url) -> IconLinks {
-    use html5ever::{
-        tendril::StrTendril,
-        tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer},
+    use html2text::Element;
+
+    // Parse once: a string containing "<meta>" in a script or comment
+    // is not a tag, and the body is not a source of server summaries.
+    let mut links = IconLinks::default();
+    let Ok(dom) = html2text::config::plain_no_decorate().parse_html(html) else {
+        return links;
     };
-    struct Links {
-        base: Url,
-        links: RefCell<IconLinks>,
-    }
-    impl TokenSink for Links {
-        type Handle = ();
-        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
-            let Token::TagToken(tag) = token else {
-                return TokenSinkResult::Continue;
-            };
-            if tag.kind != TagKind::StartTag {
-                return TokenSinkResult::Continue;
+    let mut todo = vec![(dom.document.clone(), false)];
+    let mut standard_description = None;
+    while let Some((node, in_head)) = todo.pop() {
+        let mut in_head = in_head;
+        if let Element { name, attrs, .. } = &node.data {
+            match name.local.as_ref() {
+                "head" => in_head = true,
+                "body" => in_head = false,
+                "template" | "noscript" | "svg" | "math" => continue,
+                _ => {}
             }
-            let attr = |name: &str| {
-                tag.attrs
+            let attrs = attrs.borrow();
+            let attr = |key: &str| {
+                attrs
                     .iter()
-                    .find(|attribute| attribute.name.local.as_ref() == name)
-                    .map(|attribute| attribute.value.to_string())
+                    .find(|a| a.name.local.as_ref() == key)
+                    .map(|a| a.value.as_ref())
             };
-            if tag.name.as_ref() == "meta" {
-                let key = attr("property").or_else(|| attr("name"));
-                let Some(key) = key.map(|key| key.to_ascii_lowercase()) else {
-                    return TokenSinkResult::Continue;
-                };
-                if !matches!(
-                    key.as_str(),
-                    "og:image"
+            match name.local.as_ref() {
+                "meta" => {
+                    let Some(key) = attr("property").or_else(|| attr("name")) else {
+                        continue;
+                    };
+                    let Some(content) = attr("content") else {
+                        continue;
+                    };
+                    let key = key.trim().to_ascii_lowercase();
+                    match key.as_str() {
+                        "og:description" | "description" if in_head => {
+                            let slot = if key == "og:description" {
+                                &mut links.description
+                            } else {
+                                &mut standard_description
+                            };
+                            if slot.is_none() {
+                                *slot = details::description(content).filter(|s| !s.is_empty());
+                            }
+                        }
+                        "og:image"
                         | "og:image:url"
                         | "og:image:secure_url"
                         | "twitter:image"
-                        | "twitter:image:src"
-                ) {
-                    return TokenSinkResult::Continue;
+                        | "twitter:image:src" => {
+                            if let Some(url) = safe_link(base, content) {
+                                push_site_image_candidate(
+                                    &mut links,
+                                    url,
+                                    u8::from(key.starts_with("og:")) + 1,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                let Some(content) = attr("content") else {
-                    return TokenSinkResult::Continue;
-                };
-                if let Some(url) = safe_link(&self.base, &content) {
-                    push_site_image_candidate(
-                        &mut self.links.borrow_mut(),
-                        url,
-                        u8::from(key.starts_with("og:")) + 1,
-                    );
+                "link" => {
+                    let Some(rel) = attr("rel") else { continue };
+                    let Some(url) = attr("href").and_then(|s| safe_link(base, s)) else {
+                        continue;
+                    };
+                    let has = |kind: &str| {
+                        rel.split_ascii_whitespace()
+                            .any(|v| v.eq_ignore_ascii_case(kind))
+                    };
+                    if has("manifest") && !links.manifests.contains(&url) {
+                        links.manifests.push(url.clone());
+                    }
+                    let icon = has("icon");
+                    let apple = has("apple-touch-icon") || has("apple-touch-icon-precomposed");
+                    if icon || apple {
+                        push_icon_candidate(
+                            &mut links,
+                            url,
+                            declared_icon_area(attr("sizes")),
+                            u8::from(icon) + u8::from(apple),
+                        );
+                    }
                 }
-                return TokenSinkResult::Continue;
+                _ => {}
             }
-            if tag.name.as_ref() != "link" {
-                return TokenSinkResult::Continue;
-            }
-            let Some(rel) = attr("rel") else {
-                return TokenSinkResult::Continue;
-            };
-            let Some(href) = attr("href") else {
-                return TokenSinkResult::Continue;
-            };
-            let Some(url) = safe_link(&self.base, &href) else {
-                return TokenSinkResult::Continue;
-            };
-            let tokens: Vec<_> = rel.split_ascii_whitespace().collect();
-            let mut links = self.links.borrow_mut();
-            if tokens
-                .iter()
-                .any(|token| token.eq_ignore_ascii_case("manifest"))
-            {
-                if !links.manifests.iter().any(|manifest| manifest == &url) {
-                    links.manifests.push(url.clone());
-                }
-            }
-            let standard_icon = tokens
-                .iter()
-                .any(|token| token.eq_ignore_ascii_case("icon"));
-            let apple_icon = tokens.iter().any(|token| {
-                token.eq_ignore_ascii_case("apple-touch-icon")
-                    || token.eq_ignore_ascii_case("apple-touch-icon-precomposed")
-            });
-            if standard_icon || apple_icon {
-                push_icon_candidate(
-                    &mut links,
-                    url,
-                    declared_icon_area(attr("sizes").as_deref()),
-                    u8::from(standard_icon) + u8::from(apple_icon),
-                );
-            }
-            TokenSinkResult::Continue
         }
+        todo.extend(
+            node.children
+                .borrow()
+                .iter()
+                .rev()
+                .map(|child| (child.clone(), in_head)),
+        );
     }
-    let input = BufferQueue::default();
-    input.push_back(StrTendril::from(String::from_utf8_lossy(html).as_ref()));
-    let tokenizer = Tokenizer::new(
-        Links {
-            base: base.clone(),
-            links: RefCell::new(IconLinks::default()),
-        },
-        Default::default(),
-    );
-    let _ = tokenizer.feed(&input);
-    tokenizer.end();
-    tokenizer.sink.links.into_inner()
+    links.description = links.description.or(standard_description);
+    links
 }
 
 fn manifest_icon_candidates(bytes: &[u8], base: &Url) -> Vec<IconCandidate> {
@@ -541,7 +531,7 @@ async fn nodeinfo_probe<T: SiteTransport>(
     base: &Url,
 ) -> Result<Observation, &'static str> {
     let start = Instant::now();
-    let mut url = base.join("/.well-known/nodeinfo").expect("static path");
+    let mut url = nodeinfo::discovery_url(base).map_err(|_| "probe_policy")?;
     for discovery in [true, false] {
         let (reply, checked_at) = match transport.probe(&url).await {
             Ok(answer) => answer,
@@ -562,7 +552,9 @@ async fn nodeinfo_probe<T: SiteTransport>(
                 let data: Value =
                     serde_json::from_slice(&bytes).map_err(|_| "nodeinfo_unavailable")?;
                 if discovery {
-                    url = nodeinfo_link(&data).map_err(|_| "nodeinfo_unavailable")?;
+                    url = nodeinfo::select_link(&data, nodeinfo::LinkPolicy::Public)
+                        .map_err(|_| "nodeinfo_unavailable")?
+                        .url;
                     continue;
                 }
                 Some(parse_nodeinfo(&data).map_err(|_| "nodeinfo_unavailable")?)
@@ -609,18 +601,39 @@ pub(crate) async fn collect_scheduled<T: SiteTransport>(
     .map_err(|_| "collection_timeout")?
 }
 
-pub(crate) async fn collect_images<T: SiteTransport>(
+#[cfg(test)]
+async fn collect_images<T: SiteTransport>(
     transport: &T,
     domain: &str,
 ) -> Result<SiteImages, &'static str> {
+    let (base, links) = fetch_homepage(transport, domain).await?;
+    images_from_homepage(transport, &base, links).await
+}
+
+async fn fetch_homepage<T: SiteTransport>(
+    transport: &T,
+    domain: &str,
+) -> Result<(Url, IconLinks), &'static str> {
     let domain = canonical_domain(domain).map_err(|_| "invalid_domain")?;
     let base = Url::parse(&format!("https://{domain}/")).expect("validated domain");
     let root = transport.get(&base, PAGE_LIMIT).await?;
     if root.status != 200 {
         return Err("homepage_http_status");
     }
-    let fallback = base.join("/favicon.ico").expect("static path");
     let mut links = icon_links(&root.body?, &root.url);
+    if root.url.origin() != base.origin() {
+        // Do not copy a redirect target's marketing page to this domain.
+        links.description = None;
+    }
+    Ok((base, links))
+}
+
+async fn images_from_homepage<T: SiteTransport>(
+    transport: &T,
+    base: &Url,
+    mut links: IconLinks,
+) -> Result<SiteImages, &'static str> {
+    let fallback = base.join("/favicon.ico").expect("static path");
     for manifest in std::mem::take(&mut links.manifests).into_iter().take(2) {
         if let Some(Reply {
             url,
@@ -653,13 +666,14 @@ mod tests {
             Box::pin(async move { self.0.get(url.as_str()).cloned().ok_or("offline") })
         }
     }
-    fn job() -> CrawlJob {
+    pub(super) fn job() -> CrawlJob {
         CrawlJob {
             id: uuid::Uuid::new_v4(),
             site_id: uuid::Uuid::new_v4(),
             domain: "social.example.com".into(),
             lease_token: uuid::Uuid::new_v4(),
             needs_icon: false,
+            needs_description: false,
             was_alive: false,
             lease_until: None,
         }
@@ -720,6 +734,12 @@ mod tests {
         .unwrap();
         assert_eq!(n.users, Some(0));
         assert_eq!(n.registration_open, Some(false));
+        let n = parse_nodeinfo(
+            &json!({"version":"2.1","usage":{"users":{"total":u64::MAX},"localPosts": u64::MAX}}),
+        )
+        .unwrap();
+        assert_eq!(n.users, None);
+        assert_eq!(n.posts, None);
     }
     #[tokio::test]
     async fn periodic_probe_uses_only_nodeinfo_and_treats_blocking_as_a_gap() {

@@ -23,15 +23,13 @@ pub(crate) fn render_description(source: &str) -> RenderedDescription {
 
     let rendered = markdown_to_html(source, &options);
     let html = sanitize_str(&DESCRIPTION_RULES, &rendered).unwrap_or_default();
-    let plain = html2text::from_read_with_decorator(
-        html.as_bytes(),
-        8_000,
-        html2text::render::TrivialDecorator::new(),
-    )
-    .unwrap_or_default()
-    .split_whitespace()
-    .collect::<Vec<_>>()
-    .join(" ");
+    let plain = html2text::config::with_decorator(html2text::render::TrivialDecorator::new())
+        .unicode_strikeout(false)
+        .string_from_read(html.as_bytes(), 8_000)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     RenderedDescription { html, plain }
 }
@@ -95,4 +93,17 @@ fn absolute_http_url() -> Pattern {
         Url::parse(value)
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strikeout_is_markup_in_html_but_never_injected_into_plain_text() {
+        let rendered = render_description("~~이전 이름~~ <s>첫째</s> <del>둘째</del> 새 이름");
+        assert!(rendered.html.contains("<del>이전 이름</del>"));
+        assert!(rendered.html.contains("<s>첫째</s>"));
+        assert_eq!(rendered.plain, "이전 이름 첫째 둘째 새 이름");
+    }
 }

@@ -148,7 +148,6 @@ pub(super) async fn store_observation(
                 observations::software.eq(&n.software),
                 observations::software_version.eq(&n.version),
                 observations::observed_name.eq(&n.name),
-                observations::observed_description.eq(&n.description),
                 observations::registration_open.eq(n.registration_open),
                 observations::user_count.eq(n.users),
                 observations::active_user_count.eq(n.active_users),
@@ -157,6 +156,28 @@ pub(super) async fn store_observation(
             ))
             .execute(conn)
             .await?;
+        if n.description_checked {
+            // The site row is locked by the worker before its lease is checked.
+            // Recheck editorial ownership and due time at publication, not just claim.
+            let eligible = diesel::update(sites::table.find(site))
+                .filter(sites::next_description_check_at.le(now))
+                .filter(sites::description.is_null().or(sites::description.eq("")))
+                .set(
+                    sites::next_description_check_at.eq(now.into_sql::<Timestamptz>() + 24.hours()),
+                )
+                .execute(conn)
+                .await?;
+            if eligible == 1 {
+                if let Some(description) = &n.description {
+                    let value = (!description.is_empty()).then_some(description.as_str());
+                    diesel::update(observations::table.find(site))
+                        .filter(observations::observed_description.is_distinct_from(value))
+                        .set(observations::observed_description.eq(value))
+                        .execute(conn)
+                        .await?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -262,6 +283,131 @@ mod tests {
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated FEDKR_TEST_DATABASE_URL"]
+    async fn description_refresh_is_daily_fenced_and_preserves_editorial_text() {
+        let db = fixtures::database().await;
+        let site = db
+            .add_site(&format!("desc-{}.example.org", Uuid::new_v4().simple()))
+            .await
+            .unwrap();
+        let mut conn = db.pool.get().await.unwrap();
+        async fn manual(db: &Database, conn: &mut AsyncPgConnection, site: Uuid) -> CrawlJob {
+            diesel::insert_into(jobs::table)
+                .values((
+                    jobs::id.eq(Uuid::new_v4()),
+                    jobs::site_id.eq(site),
+                    jobs::scheduled_at.eq(Utc::now()),
+                    jobs::owner_requested.eq(true),
+                ))
+                .execute(conn)
+                .await
+                .unwrap();
+            let job = db.claim_site().await.unwrap().unwrap();
+            assert_eq!(job.site_id, site);
+            job
+        }
+        async fn saved(
+            conn: &mut AsyncPgConnection,
+            site: Uuid,
+        ) -> (Option<String>, chrono::DateTime<Utc>) {
+            let text = observations::table
+                .find(site)
+                .select(observations::observed_description)
+                .first(conn)
+                .await
+                .unwrap();
+            let due = sites::table
+                .find(site)
+                .select(sites::next_description_check_at)
+                .first(conn)
+                .await
+                .unwrap();
+            (text, due)
+        }
+        let mut observation = Observation::failed("test");
+        observation.nodeinfo = Some(NodeInfo {
+            description_checked: true,
+            description: Some("first remote description".into()),
+            ..Default::default()
+        });
+        let first = manual(&db, &mut conn, site).await;
+        assert!(first.needs_description);
+        assert!(db.finish_site(&first, &observation).await.unwrap());
+        let (text, due) = saved(&mut conn, site).await;
+        assert_eq!(text.as_deref(), Some("first remote description"));
+        assert!(due > Utc::now() + Duration::hours(23));
+
+        // Owner requests do not bypass the daily schedule, even if a result claims a check.
+        let next = manual(&db, &mut conn, site).await;
+        assert!(!next.needs_description);
+        observation.nodeinfo.as_mut().unwrap().description = Some("premature".into());
+        assert!(db.finish_site(&next, &observation).await.unwrap());
+        assert_eq!(saved(&mut conn, site).await, (text.clone(), due));
+
+        diesel::update(sites::table.find(site))
+            .set(sites::next_description_check_at.eq(Utc::now() - Duration::seconds(1)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let before_health_only = saved(&mut conn, site).await;
+        let health_only = manual(&db, &mut conn, site).await;
+        assert!(health_only.needs_description);
+        observation.nodeinfo.as_mut().unwrap().description_checked = false;
+        assert!(db.finish_site(&health_only, &observation).await.unwrap());
+        assert_eq!(saved(&mut conn, site).await, before_health_only);
+        observation.nodeinfo.as_mut().unwrap().description_checked = true;
+        let failed = manual(&db, &mut conn, site).await;
+        assert!(failed.needs_description);
+        observation.nodeinfo.as_mut().unwrap().description = None;
+        assert!(db.finish_site(&failed, &observation).await.unwrap());
+        let (after_failure, failed_due) = saved(&mut conn, site).await;
+        assert_eq!(after_failure, text);
+        assert!(failed_due > Utc::now() + Duration::hours(23));
+
+        diesel::update(sites::table.find(site))
+            .set(sites::next_description_check_at.eq(Utc::now() - Duration::seconds(1)))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let edited = manual(&db, &mut conn, site).await;
+        assert!(edited.needs_description);
+        diesel::update(sites::table.find(site))
+            .set(sites::description.eq(Some("owner text")))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        observation.nodeinfo.as_mut().unwrap().description = Some("overwrite attempt".into());
+        assert!(db.finish_site(&edited, &observation).await.unwrap());
+        assert_eq!(saved(&mut conn, site).await.0, text);
+        let owner_job = manual(&db, &mut conn, site).await;
+        assert!(!owner_job.needs_description);
+        assert!(db.finish_site(&owner_job, &observation).await.unwrap());
+
+        diesel::update(sites::table.find(site))
+            .set(sites::description.eq(None::<String>))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let stale = manual(&db, &mut conn, site).await;
+        diesel::update(jobs::table.find(stale.id))
+            .set(jobs::lease_until.eq(Some(Utc::now() - Duration::seconds(1))))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let current = db.claim_site().await.unwrap().unwrap();
+        assert_ne!(stale.lease_token, current.lease_token);
+        observation.nodeinfo.as_mut().unwrap().description = Some(String::new());
+        assert!(!db.finish_site(&stale, &observation).await.unwrap());
+        assert_eq!(saved(&mut conn, site).await.0, text);
+        assert!(db.finish_site(&current, &observation).await.unwrap());
+        assert_eq!(saved(&mut conn, site).await.0, None);
+        diesel::delete(sites::table.find(site))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -859,6 +1005,10 @@ impl Database {
                 let domain = site.select(sites::domain).single_value().assume_not_null();
                 let needs_icon = jobs::owner_requested
                     .or(exists(site.filter(sites::next_image_check_at.le(now))));
+                let needs_description = exists(
+                    site.filter(sites::next_description_check_at.le(now))
+                        .filter(sites::description.is_null().or(sites::description.eq(""))),
+                );
                 let was_alive = exists(
                     observations::table
                         .filter(observations::site_id.eq(jobs::site_id))
@@ -883,6 +1033,7 @@ impl Database {
                         jobs::site_id,
                         domain,
                         needs_icon,
+                        needs_description,
                         was_alive,
                         jobs::lease_until.assume_not_null(),
                     ))
@@ -892,17 +1043,27 @@ impl Database {
                         String,
                         bool,
                         bool,
+                        bool,
                         chrono::DateTime<chrono::Utc>,
                     )>(conn)
                     .await
                     .optional()?;
                 Ok(claim.map(
-                    |(id, site_id, domain, needs_icon, was_alive, lease_until)| CrawlJob {
+                    |(
+                        id,
+                        site_id,
+                        domain,
+                        needs_icon,
+                        needs_description,
+                        was_alive,
+                        lease_until,
+                    )| CrawlJob {
                         id,
                         site_id,
                         domain,
                         lease_token: token,
                         needs_icon,
+                        needs_description,
                         was_alive,
                         lease_until: Some(lease_until),
                     },

@@ -186,7 +186,12 @@ async fn inspected_registration_is_atomic_observed_not_editorial_and_does_not_gr
     );
     // Restarted pool sees the durable job; no timer or second container needed.
     let restarted = fixtures::database().await;
-    assert_eq!(restarted.claim_site().await.unwrap().unwrap().site_id, id);
+    let job = restarted.claim_site().await.unwrap().unwrap();
+    assert_eq!(job.site_id, id);
+    assert!(job.needs_icon);
+    // The preview already supplied a description. A restart must not cause
+    // another description lookup when processing the initial image job.
+    assert!(!job.needs_description);
     f.clean().await;
 }
 

@@ -11,21 +11,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Family {
-    Mastodon,
-    Misskey,
-}
+pub(crate) use crate::backend::directory::InstanceApi as Family;
+
 impl Family {
-    // Not the member-editable software catalog: a fixed compatibility allowlist.
     pub(crate) fn parse(value: &str) -> Result<Self, Error> {
-        match value.to_ascii_lowercase().as_str() {
-            "mastodon" | "hometown" | "glitch-soc" | "fedibird" | "kmyblue" | "pleroma"
-            | "akkoma" | "gotosocial" => Ok(Self::Mastodon),
-            "misskey" | "firefish" | "iceshrimp" | "sharkey" | "cherrypick" | "foundkey"
-            | "calckey" | "catodon" | "meisskey" => Ok(Self::Misskey),
-            _ => Err(Error::ApiUnsupported),
-        }
+        Self::for_software(value).ok_or(Error::ApiUnsupported)
     }
 }
 
